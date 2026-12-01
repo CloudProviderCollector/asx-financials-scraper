@@ -187,13 +187,15 @@ class YFinanceProvider:
     def fetch_daily_price(
         self, ticker: AsxTicker, trading_date: date, session: Any = None
     ) -> DailyPriceBar:
-        """Fetch the completed session's OHLCV without requesting historical prices."""
+        """Fetch exactly one completed session's OHLCV."""
         fetched_at_utc = _utcnow()
-        if fetched_at_utc.astimezone(ASX_TIMEZONE).date() != trading_date:
-            raise RuntimeError(f"{ticker.value}: daily price fetch ran past the target date")
+        if trading_date > fetched_at_utc.astimezone(ASX_TIMEZONE).date():
+            raise ValueError(f"{ticker.value}: daily price target is in the future")
         yahoo_ticker = yf.Ticker(ticker.yahoo_symbol, session=session)
         failures: list[SegmentFailure] = []
-        bars = self._fetch_price_history(yahoo_ticker, trading_date, fetched_at_utc, failures)
+        bars = self._fetch_price_history(
+            yahoo_ticker, trading_date, fetched_at_utc, failures, end_date=trading_date
+        )
         if failures:
             raise ValueError(
                 f"{ticker.value}: daily price fetch failed: "
@@ -367,6 +369,7 @@ class YFinanceProvider:
         latest_price_date: date | None,
         fetched_at_utc: datetime,
         failures: list[SegmentFailure],
+        end_date: date | None = None,
     ) -> list[DailyPriceBar]:
         today = fetched_at_utc.astimezone(ASX_TIMEZONE).date()
         if latest_price_date is not None and latest_price_date > today:
@@ -378,7 +381,7 @@ class YFinanceProvider:
             options["period"] = "max"
         else:
             options["start"] = latest_price_date.isoformat()
-            options["end"] = (today + timedelta(days=1)).isoformat()
+            options["end"] = ((end_date or today) + timedelta(days=1)).isoformat()
 
         try:
             frame = _run_yfinance_without_pandas4_warning(lambda: yahoo_ticker.history(**options))

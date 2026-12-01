@@ -28,6 +28,7 @@ from asx_financials.domain.models import (
     TickerUniverseSyncResult,
 )
 from asx_financials.domain.value_objects import AsxTicker
+from asx_financials.infrastructure.persistence.capture_lease import CaptureLease
 from asx_financials.infrastructure.persistence.schema import (
     corporate_actions as corporate_actions_table,
 )
@@ -51,8 +52,13 @@ def create_postgres_data_store(database_url: str) -> "PostgresFinancialDataStore
 class PostgresFinancialDataStore:
     """Synchronous adapter. Migrations must be explicitly applied before use."""
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, lease: CaptureLease | None = None) -> None:
         self._engine = engine
+        self._lease = lease
+
+    def _fence_capture(self, connection: Any) -> None:
+        if self._lease is not None:
+            self._lease.assert_owned(connection)
 
     def sync_ticker_universe(
         self,
@@ -189,6 +195,7 @@ class PostgresFinancialDataStore:
         started_at_utc: datetime,
     ) -> None:
         with self._engine.begin() as connection:
+            self._fence_capture(connection)
             connection.execute(
                 ingestion_runs.insert().values(
                     run_id=ingestion_run_id,
@@ -203,6 +210,7 @@ class PostgresFinancialDataStore:
                     segment_failures=[],
                 )
             )
+            self._fence_capture(connection)
 
     def complete_ingestion_run(
         self,
@@ -221,6 +229,7 @@ class PostgresFinancialDataStore:
         corporate_actions: Sequence[CorporateAction] = (),
     ) -> PersistedIngestionOutcome:
         with self._engine.begin() as connection:
+            self._fence_capture(connection)
             run = connection.execute(
                 select(ingestion_runs.c.run_id)
                 .where(ingestion_runs.c.run_id == ingestion_run_id)
@@ -378,6 +387,7 @@ class PostgresFinancialDataStore:
                     stored_fact_count=fact_count,
                 )
             )
+            self._fence_capture(connection)
         return PersistedIngestionOutcome(inserted_count, len(raw_payloads), len(daily_price_bars))
 
     def _insert_statement_snapshot(
@@ -491,6 +501,7 @@ class PostgresFinancialDataStore:
         message: str,
     ) -> None:
         with self._engine.begin() as connection:
+            self._fence_capture(connection)
             connection.execute(
                 update(ingestion_runs)
                 .where(ingestion_runs.c.run_id == ingestion_run_id)
@@ -500,6 +511,7 @@ class PostgresFinancialDataStore:
                     message=message,
                 )
             )
+            self._fence_capture(connection)
 
     def get_latest_price_date(
         self, ticker: AsxTicker, exchange_code: str = ASX_EXCHANGE_CODE

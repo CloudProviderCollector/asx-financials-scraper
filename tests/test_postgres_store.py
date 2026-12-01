@@ -24,15 +24,77 @@ from asx_financials.domain.models import (
     SegmentFailure,
 )
 from asx_financials.domain.value_objects import AsxTicker
+from asx_financials.infrastructure.persistence import capture_lease
+from asx_financials.infrastructure.persistence.capture_lease import LEASE_NAME, CaptureLease
 from asx_financials.infrastructure.persistence.schema import (
     corporate_actions,
     daily_prices,
     financial_facts,
     ingestion_runs,
+    profile_capture_leases,
     statement_snapshots,
     tickers,
 )
 from asx_financials.infrastructure.persistence.store import PostgresFinancialDataStore
+
+
+def test_expired_capture_lease_is_taken_over_and_fences_old_owner(database) -> None:
+    with CaptureLease(database) as first:
+        old_store = PostgresFinancialDataStore(database, lease=first)
+        with database.begin() as connection:
+            connection.execute(
+                profile_capture_leases.update()
+                .where(profile_capture_leases.c.name == LEASE_NAME)
+                .values(expires_at=datetime(2020, 1, 1, tzinfo=UTC))
+            )
+        with CaptureLease(database) as second:
+            new_store = PostgresFinancialDataStore(database, lease=second)
+            with pytest.raises(RuntimeError, match="expired or was taken over"):
+                old_store.start_ingestion_run(str(uuid4()), AsxTicker("BHP"), "BHP.AX", NOW)
+            run_id = str(uuid4())
+            new_store.start_ingestion_run(run_id, AsxTicker("BHP"), "BHP.AX", NOW)
+            with database.connect() as connection:
+                assert (
+                    connection.scalar(
+                        select(ingestion_runs.c.status).where(ingestion_runs.c.run_id == run_id)
+                    )
+                    == IngestionRunStatus.RUNNING.value
+                )
+        with database.connect() as connection:
+            with pytest.raises(RuntimeError, match="expired or was taken over"):
+                first.assert_owned(connection)
+
+
+def test_capture_write_rolls_back_if_lease_expires_before_commit(database, monkeypatch) -> None:
+    monkeypatch.setattr(capture_lease, "LEASE_SECONDS", 1)
+    run_id = str(uuid4())
+    with CaptureLease(database) as lease:
+        with pytest.raises(RuntimeError, match="expired or was taken over"):
+            with database.begin() as connection:
+                lease.assert_owned(connection)
+                connection.execute(
+                    ingestion_runs.insert().values(
+                        run_id=run_id,
+                        exchange_code="ASX",
+                        run_type="ticker_fundamentals",
+                        ticker="BHP",
+                        yahoo_symbol="BHP.AX",
+                        source_name="yfinance",
+                        status="running",
+                        started_at=NOW,
+                        message="Ingestion started.",
+                    )
+                )
+                connection.exec_driver_sql("SELECT pg_sleep(1.1)")
+                lease.assert_owned(connection)
+    with database.connect() as connection:
+        assert (
+            connection.scalar(
+                select(ingestion_runs.c.run_id).where(ingestion_runs.c.run_id == run_id)
+            )
+            is None
+        )
+
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 

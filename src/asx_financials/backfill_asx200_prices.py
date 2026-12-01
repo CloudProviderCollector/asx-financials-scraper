@@ -77,8 +77,8 @@ def backfill(engine: Engine, progress: Path, interval: int = 60) -> None:
     if interval < 60:
         raise ValueError("The minimum interval between ticker starts is 60 seconds")
     symbols = load_tickers(ROSTER)
-    if len(symbols) != 200:
-        raise ValueError("ASX 200 roster must contain exactly 200 tickers")
+    if len(symbols) != 199:
+        raise ValueError("Active ASX 200 roster must contain exactly 199 tickers")
     completed, last_start = read_progress(progress)
     remaining = [symbol for symbol in symbols if symbol not in completed]
     print(f"Backfilling {len(remaining)} of {len(symbols)} tickers", flush=True)

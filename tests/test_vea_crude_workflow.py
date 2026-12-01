@@ -2,6 +2,7 @@
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -64,7 +65,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         "market-catch-up",
     ]
     assert registered[0].idempotency.key_expression == "input.date"
-    assert registered[1].idempotency.key_expression == "input.date"
+    assert registered[1].idempotency.key_expression == 'input.date + ":" + input.missing'
     assert registered[2].idempotency.key_expression == '"asx-200-index-capture:" + input.date'
     assert [item.crons for item in registered] == [
         ["0 23 * * *"],
@@ -85,25 +86,25 @@ def test_catch_up_dispatches_each_missing_run_and_reports_failure(
 
     client = Mock()
     monkeypatch.setattr(catch_up, "dispatch", fail)
-    monkeypatch.setattr(catch_up, "dispatch_asx_200", lambda now: calls.append("ASX 200"))
+    monkeypatch.setattr(catch_up, "dispatch_asx_200", lambda day, missing: calls.append("ASX 200"))
     monkeypatch.setattr(catch_up, "dispatch_index", lambda now: calls.append("INDEX"))
-    monkeypatch.setattr(catch_up, "_has_success_or_active_run", lambda *args: False)
+    monkeypatch.setattr(catch_up, "create_engine", lambda *args, **kwargs: Mock())
+    monkeypatch.setattr(catch_up, "get_settings", lambda: SimpleNamespace(database_url="test"))
+    monkeypatch.setattr(catch_up, "load_tickers", lambda path: ["CBA"])
+    monkeypatch.setattr(catch_up, "completed_session_tickers", lambda engine, day: set())
+    monkeypatch.setattr(catch_up, "_has_success_or_active_run", lambda *args, **kwargs: False)
     with pytest.raises(ExceptionGroup, match="Market catch-up dispatch failed"):
         catch_up.run_catch_up(client, datetime(2026, 11, 12, 20, 10, tzinfo=workflow.SYDNEY))
-    assert calls == ["VEA", "ASX 200", "INDEX"]
+    assert calls == ["ASX 200", "VEA", "INDEX"]
 
 
-def test_asx_200_dispatch_uses_date_key_and_skips_before_close(
+def test_asx_200_dispatch_uses_target_and_missing_fingerprint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(catch_up, "asx_200_job", Mock())
-    before = datetime(2026, 11, 12, 16, tzinfo=workflow.SYDNEY)
-    catch_up.dispatch_asx_200(before)
-    catch_up.asx_200_job.run.assert_not_called()
-    after = datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY)
-    catch_up.dispatch_asx_200(after)
+    catch_up.dispatch_asx_200(date(2026, 11, 12), {"BHP", "CBA"})
     assert catch_up.asx_200_job.run.call_args.kwargs == {
-        "input": catch_up.Asx200Input(date="2026-11-12"),
+        "input": catch_up.Asx200Input(date="2026-11-12", missing=sha256(b"BHP,CBA").hexdigest()),
         "wait_for_result": False,
     }
 
@@ -146,7 +147,7 @@ def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatc
     [
         (
             datetime(2026, 7, 6, 16, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate"],
+            ["asx-200-profile-capture", "vea-crude-evaluate"],
         ),
         (
             datetime(2026, 7, 6, 17, tzinfo=workflow.SYDNEY),
@@ -154,7 +155,7 @@ def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatc
         ),
         (
             datetime(2026, 7, 6, 17, 10, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate", "asx-200-profile-capture", "asx-200-index-capture"],
+            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
         ),
         (
             datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY),
@@ -166,15 +167,15 @@ def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatc
         ),
         (
             datetime(2026, 11, 12, 18, 10, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate", "asx-200-profile-capture", "asx-200-index-capture"],
+            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
         ),
         (
             datetime(2026, 11, 12, 20, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate", "asx-200-profile-capture", "asx-200-index-capture"],
+            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
         ),
         (
             datetime(2026, 11, 12, 20, 10, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate", "asx-200-profile-capture", "asx-200-index-capture"],
+            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
         ),
     ],
 )
@@ -185,7 +186,7 @@ def test_catch_up_waits_for_each_daily_utc_schedule(
     monkeypatch.setattr(
         catch_up,
         "_has_success_or_active_run",
-        lambda client, name, day, due, at: checked.append(name) or True,
+        lambda client, name, day, due, at, **kwargs: checked.append(name) or True,
     )
     catch_up.run_catch_up(Mock(), now.astimezone(UTC))
     assert checked == expected
@@ -301,11 +302,88 @@ def test_index_catch_up_is_independent_of_successful_profile_run(
     monkeypatch.setattr(catch_up, "job", Mock())
     monkeypatch.setattr(catch_up, "asx_200_job", Mock())
     monkeypatch.setattr(catch_up, "index_job", Mock())
+    monkeypatch.setattr(catch_up, "create_engine", lambda *args, **kwargs: Mock())
+    monkeypatch.setattr(catch_up, "get_settings", lambda: SimpleNamespace(database_url="test"))
+    monkeypatch.setattr(catch_up, "load_tickers", lambda path: ["CBA"])
+    monkeypatch.setattr(catch_up, "completed_session_tickers", lambda engine, day: {"CBA"})
     catch_up.run_catch_up(client, datetime(2026, 11, 12, 18, 10, tzinfo=workflow.SYDNEY))
     catch_up.index_job.run.assert_called_once_with(
         input=catch_up.IndexInput(date="2026-11-12"), wait_for_result=False
     )
     catch_up.asx_200_job.run.assert_not_called()
+
+
+def test_unified_capture_retries_missing_previous_session_stock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = Mock()
+    client = Mock()
+    job = Mock()
+    monkeypatch.setattr(catch_up, "asx_200_job", job)
+    monkeypatch.setattr(catch_up, "job", Mock())
+    monkeypatch.setattr(catch_up, "index_job", Mock())
+    monkeypatch.setattr(catch_up, "create_engine", lambda *args, **kwargs: engine)
+    monkeypatch.setattr(catch_up, "get_settings", lambda: SimpleNamespace(database_url="test"))
+    monkeypatch.setattr(catch_up, "load_tickers", lambda path: [f"T{i:03}" for i in range(200)])
+    completed = {f"T{i:03}" for i in range(199)}
+    monkeypatch.setattr(catch_up, "completed_session_tickers", lambda engine, day: completed)
+    audit = Mock(
+        side_effect=lambda client, name, *args, **kwargs: name != "asx-200-profile-capture"
+    )
+    monkeypatch.setattr(catch_up, "_has_success_or_active_run", audit)
+    now = datetime(2026, 11, 30, 10, tzinfo=workflow.SYDNEY)
+    catch_up.run_catch_up(client, now)
+    job.run.assert_called_once_with(
+        input=catch_up.Asx200Input(date="2026-11-27", missing=sha256(b"T199").hexdigest()),
+        wait_for_result=False,
+    )
+    assert audit.call_args_list[0].kwargs == {"include_completed": False}
+    assert (
+        catch_up._run_target(
+            _run(
+                "asx-200-profile-capture",
+                V1TaskStatus.QUEUED,
+                now.astimezone(UTC),
+                payload={"date": "2026-11-27"},
+            ),
+            "asx-200-profile-capture",
+        )
+        == "2026-11-27"
+    )
+    completed.add("T199")
+    job.reset_mock()
+    catch_up.run_catch_up(client, now)
+    job.run.assert_not_called()
+
+
+def test_completed_capture_does_not_block_missing_profiles() -> None:
+    client = Mock()
+    due = datetime(2026, 11, 27, 7, tzinfo=UTC)
+    client.runs.list.return_value.rows = [
+        _run(
+            "asx-200-profile-capture",
+            V1TaskStatus.COMPLETED,
+            due,
+            payload={"date": "2026-11-27"},
+        )
+    ]
+    assert not catch_up._has_success_or_active_run(
+        client,
+        "asx-200-profile-capture",
+        date(2026, 11, 27),
+        due,
+        due.replace(day=30),
+        include_completed=False,
+    )
+    client.runs.list.return_value.rows[0].status = V1TaskStatus.RUNNING
+    assert catch_up._has_success_or_active_run(
+        client,
+        "asx-200-profile-capture",
+        date(2026, 11, 27),
+        due,
+        due.replace(day=30),
+        include_completed=False,
+    )
 
 
 def test_telegram_rejection_and_success(monkeypatch: pytest.MonkeyPatch) -> None:
