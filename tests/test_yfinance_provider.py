@@ -124,6 +124,22 @@ def test_daily_price_fetch_requests_only_target_session(monkeypatch) -> None:
     assert bar.volume == 123456
 
 
+def test_daily_price_fetch_can_request_last_closed_session_on_next_day(monkeypatch) -> None:
+    ticker = StubTicker()
+    monkeypatch.setattr(yfinance_provider.yf, "Ticker", lambda *args, **kwargs: ticker)
+    monkeypatch.setattr(yfinance_provider, "_utcnow", lambda: datetime(2026, 4, 24, 8, tzinfo=UTC))
+
+    bar = YFinanceProvider().fetch_daily_price(AsxTicker.parse("BHP"), date(2026, 4, 23))
+
+    assert ticker.history_options == {
+        "interval": "1d",
+        "auto_adjust": False,
+        "start": "2026-04-23",
+        "end": "2026-04-24",
+    }
+    assert bar.trading_date == date(2026, 4, 23)
+
+
 def test_daily_price_fetch_rejects_missing_or_invalid_volume(monkeypatch) -> None:
     class MissingVolumeTicker(StubTicker):
         def history(self, **kwargs):

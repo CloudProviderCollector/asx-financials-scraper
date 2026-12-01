@@ -1,5 +1,6 @@
 """ASX 200 profile and daily price captures and request pacing."""
 
+import csv
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -9,13 +10,27 @@ from curl_cffi import requests
 from workflows import asx_200_profiles_workflow as workflow
 
 
+@pytest.fixture(autouse=True)
+def capture_lease(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    lease = MagicMock()
+    lease.assert_owned = Mock()
+    lease.__enter__.return_value = lease
+    monkeypatch.setattr(workflow, "CaptureLease", lambda engine: lease)
+    return lease
+
+
 def test_roster_is_resolved_from_repository_root() -> None:
     assert workflow.ROSTER.is_file()
-    assert workflow.ROSTER.name == "asx200_20261122.csv"
+    assert workflow.ROSTER.name == "asx200_20261201.csv"
     tickers = workflow.load_tickers(workflow.ROSTER)
-    assert len(tickers) == 200
+    assert len(tickers) == 199
     assert {"BJY", "DVP", "XYZ"} <= set(tickers)
-    assert {"ASK", "IFL", "NSR", "QUB", "XYX"}.isdisjoint(tickers)
+    assert {"ASK", "IFL", "NSR", "QUB", "VAU", "XYX"}.isdisjoint(tickers)
+    with workflow.ROSTER.with_name("asx200_20261122.csv").open(newline="") as source:
+        original = list(csv.DictReader(source))
+    with workflow.ROSTER.open(newline="") as source:
+        active = list(csv.DictReader(source))
+    assert active == [row for row in original if row["ticker"] != "VAU"]
 
 
 class AfterClose(datetime):
@@ -26,7 +41,7 @@ class AfterClose(datetime):
 
 def test_capture_rejects_asx_300_roster(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(workflow, "load_tickers", lambda path: [f"T{i:03}" for i in range(300)])
-    with pytest.raises(ValueError, match="ASX 200 roster must contain exactly 200 tickers"):
+    with pytest.raises(ValueError, match="Active ASX 200 roster must contain exactly 199 tickers"):
         workflow.capture(Mock(), datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
 
 
@@ -45,6 +60,20 @@ def test_capture_only_after_close_on_current_session(
 ) -> None:
     day = workflow.session_today(timestamp.astimezone(UTC))
     assert (day.isoformat() if day else None) == expected
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected"),
+    [
+        (datetime(2026, 11, 12, 16, tzinfo=workflow.SYDNEY), date(2026, 11, 11)),
+        (datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY), date(2026, 11, 12)),
+        (datetime(2026, 11, 13, 16, tzinfo=workflow.SYDNEY), date(2026, 11, 12)),
+        (datetime(2026, 11, 15, 20, tzinfo=workflow.SYDNEY), date(2026, 11, 13)),
+        (datetime(2026, 11, 16, 17, tzinfo=workflow.SYDNEY), date(2026, 11, 16)),
+    ],
+)
+def test_latest_closed_session_tracks_last_asx_5pm(timestamp: datetime, expected: date) -> None:
+    assert workflow.latest_closed_session(timestamp) == expected
 
 
 def test_http_requests_are_spaced_ten_seconds_including_retries(
@@ -67,6 +96,39 @@ def test_http_requests_are_spaced_ten_seconds_including_retries(
         elapsed[0] = 13.0
         session.request("GET", "https://example.test/next")
     assert sent == [0.0, 10.0, 20.0]
+
+
+def test_paced_session_aborts_after_host_sleep_before_next_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    elapsed = [0.0]
+    sent: list[str] = []
+    monkeypatch.setattr(workflow.time, "time", lambda: elapsed[0])
+    monkeypatch.setattr(workflow.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(requests.Session, "request", lambda *args, **kwargs: sent.append(args[1]))
+    with workflow.PacedSession() as session:
+        session.request("GET", "first")
+        elapsed[0] = workflow.MAX_PAUSE_SECONDS + 1
+        with pytest.raises(workflow.CaptureInterruptedError, match="aborting to release lease"):
+            session.request("GET", "second")
+    assert sent == ["GET"]
+
+
+def test_paced_session_aborts_when_request_returns_after_long_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    elapsed = [0.0]
+    monkeypatch.setattr(workflow.time, "time", lambda: elapsed[0])
+    monkeypatch.setattr(workflow.time, "monotonic", lambda: elapsed[0])
+
+    def long_request(*args: object, **kwargs: object) -> object:
+        elapsed[0] = workflow.MAX_PAUSE_SECONDS + 1
+        return Mock()
+
+    monkeypatch.setattr(requests.Session, "request", long_request)
+    with workflow.PacedSession() as session:
+        with pytest.raises(workflow.CaptureInterruptedError, match="aborting to release lease"):
+            session.request("GET", "first")
 
 
 def test_completed_profiles_only_count_after_market_close() -> None:
@@ -93,21 +155,26 @@ def test_resume_requires_both_profile_and_daily_price(
         raw_payloads=[Mock()],
     )
     monkeypatch.setattr(
-        workflow, "load_tickers", lambda path: ["BHP", "CBA"] + [f"T{i:03}" for i in range(198)]
+        workflow, "load_tickers", lambda path: ["BHP", "CBA"] + [f"T{i:03}" for i in range(197)]
     )
     monkeypatch.setattr(
         workflow,
         "completed_tickers",
-        lambda engine, day: {"BHP", "CBA", *[f"T{i:03}" for i in range(198)]},
+        lambda engine, day: {"BHP", "CBA", *[f"T{i:03}" for i in range(197)]},
     )
     monkeypatch.setattr(
         workflow,
         "completed_price_tickers",
-        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(198)]},
+        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(197)]},
+    )
+    monkeypatch.setattr(
+        workflow,
+        "completed_session_tickers",
+        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(197)]},
     )
     price_bar = Mock()
     provider.fetch_daily_price.return_value = price_bar
-    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine: store)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
     monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
     monkeypatch.setattr(workflow, "PacedSession", MagicMock())
     monkeypatch.setattr(workflow, "datetime", AfterClose)
@@ -121,7 +188,7 @@ def test_resume_requires_both_profile_and_daily_price(
         == provider.fetch_profile.return_value.raw_payloads
     )
     assert store.complete_ingestion_run.call_args.kwargs["statement_snapshots"] == []
-    engine.connect.return_value.__enter__.return_value.execute.assert_called()
+    assert store.complete_ingestion_run.called
 
 
 def test_completed_price_tickers_only_reads_target_session() -> None:
@@ -133,46 +200,119 @@ def test_completed_price_tickers_only_reads_target_session() -> None:
     assert "daily_prices.close IS NOT NULL" in str(query)
 
 
+def test_completed_session_requires_mapped_or_same_day_profile_and_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value.scalars.return_value = ["BHP"]
+    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: {"CBA"})
+    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: {"BHP", "ZIP"})
+    assert workflow.completed_session_tickers(engine, date(2026, 11, 12)) == {"BHP"}
+
+
 def test_failed_profile_remains_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = MagicMock()
     store = Mock()
     provider = Mock()
     provider.fetch_profile.return_value = SimpleNamespace(company_profile=None)
-    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA"] * 200)
-    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: set())
-    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: set())
-    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine: store)
+    completed = {f"T{i:03}" for i in range(198)}
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", *completed])
+    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
     monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
     monkeypatch.setattr(workflow, "PacedSession", MagicMock())
     monkeypatch.setattr(workflow, "datetime", AfterClose)
 
-    with pytest.raises(ValueError, match="no company profile"):
+    with pytest.raises(RuntimeError, match=r"Captured 0/1.*no company profile"):
         workflow.capture(engine, datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
     store.mark_ingestion_run_failed.assert_called_once()
     store.complete_ingestion_run.assert_not_called()
 
 
-def test_profile_finishing_after_midnight_is_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_late_profile_requires_price_and_maps_to_last_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     engine = MagicMock()
     store = Mock()
     provider = Mock()
     provider.fetch_profile.return_value = SimpleNamespace(
         company_profile=SimpleNamespace(
-            fetched_at_utc=datetime(2026, 11, 13, 0, tzinfo=workflow.SYDNEY)
-        )
+            fetched_at_utc=datetime(2026, 11, 13, 12, tzinfo=workflow.SYDNEY),
+            profile_payload={
+                "regularMarketTime": datetime(2026, 11, 12, 15, tzinfo=workflow.SYDNEY).timestamp()
+            },
+        ),
+        raw_payloads=[],
     )
-    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA"] * 200)
-    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: set())
-    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: set())
-    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine: store)
+    completed = {f"T{i:03}" for i in range(198)}
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", *completed])
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
     monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
     monkeypatch.setattr(workflow, "PacedSession", MagicMock())
-    monkeypatch.setattr(workflow, "datetime", AfterClose)
 
-    with pytest.raises(RuntimeError, match="past midnight"):
-        workflow.capture(engine, datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
-    store.mark_ingestion_run_failed.assert_called_once()
+    class NextDay(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return datetime(2026, 11, 13, 12, tzinfo=workflow.SYDNEY).astimezone(UTC)
+
+    monkeypatch.setattr(workflow, "datetime", NextDay)
+    assert workflow.capture(engine, NextDay.now()) == 1
+    provider.fetch_daily_price.assert_called_once()
+    assert provider.fetch_daily_price.call_args.args[1] == date(2026, 11, 12)
+    store.complete_ingestion_run.assert_called_once()
+    assert store.complete_ingestion_run.call_args.kwargs["daily_price_bars"]
+    connection = engine.begin.return_value.__enter__.return_value
+    assert connection.execute.called
+    assert "ON CONFLICT (session_date, ticker) DO UPDATE" in str(
+        connection.execute.call_args.args[0]
+    )
+
+
+def test_late_stale_quote_cannot_be_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = MagicMock()
+    store = Mock()
+    provider = Mock()
+    provider.fetch_profile.return_value = SimpleNamespace(
+        company_profile=SimpleNamespace(
+            fetched_at_utc=datetime(2026, 11, 30, 10, tzinfo=workflow.SYDNEY),
+            profile_payload={
+                "regularMarketTime": datetime(2026, 11, 17, tzinfo=workflow.SYDNEY).timestamp()
+            },
+        )
+    )
+    completed = {f"T{i:03}" for i in range(198)}
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["ZIP", *completed])
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
+    monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
+    monkeypatch.setattr(workflow, "PacedSession", MagicMock())
+
+    class MondayMorning(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return datetime(2026, 11, 30, 10, tzinfo=workflow.SYDNEY).astimezone(UTC)
+
+    monkeypatch.setattr(workflow, "datetime", MondayMorning)
+    with pytest.raises(RuntimeError, match="quote date 2026-11-17"):
+        workflow.capture(engine, MondayMorning.now())
+    provider.fetch_daily_price.assert_not_called()
     store.complete_ingestion_run.assert_not_called()
+    store.mark_ingestion_run_failed.assert_called_once()
+
+
+def test_capture_rejects_outdated_target_before_acquiring_lease(
+    capture_lease: MagicMock,
+) -> None:
+    with pytest.raises(ValueError, match="latest closed ASX session"):
+        workflow.capture(
+            Mock(),
+            datetime(2026, 11, 13, 17, tzinfo=workflow.SYDNEY),
+            date(2026, 11, 12),
+        )
+    capture_lease.__enter__.assert_not_called()
 
 
 def test_missing_daily_price_fails_without_saving_profile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,18 +325,110 @@ def test_missing_daily_price_fails_without_saving_profile(monkeypatch: pytest.Mo
         )
     )
     provider.fetch_daily_price.side_effect = ValueError("no daily price and volume")
-    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA"] * 200)
-    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: set())
-    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: set())
-    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine: store)
+    completed = {f"T{i:03}" for i in range(198)}
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", *completed])
+    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
     monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
     monkeypatch.setattr(workflow, "PacedSession", MagicMock())
     monkeypatch.setattr(workflow, "datetime", AfterClose)
 
-    with pytest.raises(ValueError, match="no daily price and volume"):
+    with pytest.raises(RuntimeError, match=r"Captured 0/1.*no daily price and volume"):
         workflow.capture(engine, datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
     store.mark_ingestion_run_failed.assert_called_once()
     store.complete_ingestion_run.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [ValueError("no profile"), RuntimeError("Yahoo DNS failed")])
+def test_capture_continues_after_ticker_fetch_failure(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    engine = MagicMock()
+    store = Mock()
+    provider = Mock()
+    provider.fetch_profile.side_effect = [
+        error,
+        SimpleNamespace(
+            company_profile=SimpleNamespace(
+                fetched_at_utc=datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY)
+            ),
+            raw_payloads=[],
+        ),
+    ]
+    completed = {f"T{i:03}" for i in range(197)}
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", "BHP", *completed])
+    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
+    monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
+    monkeypatch.setattr(workflow, "PacedSession", MagicMock())
+    monkeypatch.setattr(workflow, "datetime", AfterClose)
+
+    with pytest.raises(RuntimeError, match=r"Captured 1/2.*1 failed: CBA"):
+        workflow.capture(engine, datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
+    assert provider.fetch_profile.call_count == 2
+    store.mark_ingestion_run_failed.assert_called_once()
+    store.complete_ingestion_run.assert_called_once()
+    assert store.complete_ingestion_run.call_args.kwargs["ticker"].value == "BHP"
+
+
+def test_capture_stops_on_database_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = MagicMock()
+    store = Mock()
+    store.complete_ingestion_run.side_effect = RuntimeError("database unavailable")
+    provider = Mock()
+    provider.fetch_profile.return_value = SimpleNamespace(
+        company_profile=SimpleNamespace(
+            fetched_at_utc=datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY)
+        ),
+        raw_payloads=[],
+    )
+    completed = {f"T{i:03}" for i in range(197)}
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", "BHP", *completed])
+    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
+    monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
+    monkeypatch.setattr(workflow, "PacedSession", MagicMock())
+    monkeypatch.setattr(workflow, "datetime", AfterClose)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        workflow.capture(engine, datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
+    provider.fetch_profile.assert_called_once()
+    store.mark_ingestion_run_failed.assert_called_once()
+
+
+def test_capture_releases_lease_after_pause(
+    monkeypatch: pytest.MonkeyPatch, capture_lease: MagicMock
+) -> None:
+    engine = MagicMock()
+    store = Mock()
+    provider = Mock()
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.check_awake.side_effect = [
+        None,
+        workflow.CaptureInterruptedError("capture paused"),
+        workflow.CaptureInterruptedError("capture paused"),
+    ]
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA"] * 199)
+    monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: set())
+    monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: set())
+    monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: set())
+    monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
+    monkeypatch.setattr(workflow, "YFinanceProvider", lambda: provider)
+    monkeypatch.setattr(workflow, "PacedSession", lambda: session)
+    monkeypatch.setattr(workflow, "datetime", AfterClose)
+
+    with pytest.raises(RuntimeError, match="capture paused"):
+        workflow.capture(engine, datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
+    store.mark_ingestion_run_failed.assert_not_called()
+    store.complete_ingestion_run.assert_not_called()
+    capture_lease.__exit__.assert_called_once()
 
 
 def test_registers_independent_idempotent_capture_job() -> None:
@@ -214,5 +446,5 @@ def test_registers_independent_idempotent_capture_job() -> None:
     client.workflow.side_effect = factory
     assert workflow.register_workflows(client) is workflows[0]
     assert [item.name for item in workflows] == ["asx-200-profile-capture"]
-    assert workflows[0].idempotency.key_expression == "input.date"
+    assert workflows[0].idempotency.key_expression == 'input.date + ":" + input.missing'
     assert workflows[0].task.call_args.kwargs["execution_timeout"].total_seconds() == 7 * 3600

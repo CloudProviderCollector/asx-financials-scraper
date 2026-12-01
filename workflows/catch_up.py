@@ -3,14 +3,24 @@
 import logging
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as clock_time
+from hashlib import sha256
 from typing import Any
 
 from hatchet_sdk import Hatchet
 from hatchet_sdk.clients.rest.models import V1TaskStatus
 from hatchet_sdk.exceptions import IdempotencyCollisionError
+from sqlalchemy import create_engine
 
+from asx_financials.config import get_settings
+from asx_financials.ingest_ticker_csv import load_tickers
 from workflows.asx_200_index_workflow import CaptureInput as IndexInput
-from workflows.asx_200_profiles_workflow import SYDNEY, session_today
+from workflows.asx_200_profiles_workflow import (
+    ROSTER,
+    SYDNEY,
+    completed_session_tickers,
+    latest_closed_session,
+    session_today,
+)
 from workflows.asx_200_profiles_workflow import CaptureInput as Asx200Input
 from workflows.vea_crude_workflow import CheckInput, target_session, yesterday
 
@@ -40,12 +50,12 @@ def dispatch(target: date) -> None:
         LOGGER.info("Evaluation for %s is already queued or running", target)
 
 
-def dispatch_asx_200(now: datetime) -> None:
-    day = session_today(now)
-    if day is None:
-        return
+def dispatch_asx_200(day: date, missing: set[str]) -> None:
     try:
-        asx_200_job.run(input=Asx200Input(date=day.isoformat()), wait_for_result=False)
+        fingerprint = sha256(",".join(sorted(missing)).encode()).hexdigest()
+        asx_200_job.run(
+            input=Asx200Input(date=day.isoformat(), missing=fingerprint), wait_for_result=False
+        )
     except IdempotencyCollisionError:
         LOGGER.info("ASX 200 profile capture for %s is already queued or running", day)
 
@@ -83,6 +93,8 @@ def _run_target(run: Any, name: str) -> str | None:
     if run.status in (V1TaskStatus.QUEUED, V1TaskStatus.RUNNING):
         if name == "vea-crude-evaluate":
             return target_session(yesterday(run.created_at)).isoformat()
+        if name == "asx-200-profile-capture":
+            return latest_closed_session(run.created_at).isoformat()
         day = session_today(run.created_at)
         return day.isoformat() if day else None
     if run.status == V1TaskStatus.COMPLETED:
@@ -91,7 +103,13 @@ def _run_target(run: Any, name: str) -> str | None:
 
 
 def _has_success_or_active_run(
-    hatchet: Hatchet, name: str, target: date, due: datetime, now: datetime
+    hatchet: Hatchet,
+    name: str,
+    target: date,
+    due: datetime,
+    now: datetime,
+    *,
+    include_completed: bool = True,
 ) -> bool:
     since = datetime.combine(target, clock_time.min, SYDNEY).astimezone(UTC)
     offset = 0
@@ -100,10 +118,8 @@ def _has_success_or_active_run(
         for run in page.rows:
             if run.workflow_name != name or run.created_at < due:
                 continue
-            if run.status not in (
-                V1TaskStatus.COMPLETED,
-                V1TaskStatus.RUNNING,
-                V1TaskStatus.QUEUED,
+            if run.status not in (V1TaskStatus.RUNNING, V1TaskStatus.QUEUED) and not (
+                include_completed and run.status == V1TaskStatus.COMPLETED
             ):
                 continue
             if _run_target(run, name) == target.isoformat():
@@ -117,14 +133,9 @@ def run_catch_up(hatchet: Hatchet, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     vea_day = target_session(yesterday(now))
     asx_200_day = session_today(now)
+    profile_day = latest_closed_session(now)
     jobs = (
         ("vea-crude-evaluate", vea_day, _due(vea_day, 23), lambda: dispatch(vea_day)),
-        (
-            "asx-200-profile-capture",
-            asx_200_day,
-            _due(asx_200_day, 7) if asx_200_day else None,
-            lambda: dispatch_asx_200(now),
-        ),
         (
             "asx-200-index-capture",
             asx_200_day,
@@ -133,6 +144,26 @@ def run_catch_up(hatchet: Hatchet, now: datetime | None = None) -> None:
         ),
     )
     errors: list[Exception] = []
+    try:
+        profile_due = _due(profile_day, 7)
+        if now >= profile_due + timedelta(minutes=10) and not _has_success_or_active_run(
+            hatchet,
+            "asx-200-profile-capture",
+            profile_day,
+            profile_due,
+            now,
+            include_completed=False,
+        ):
+            engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+            try:
+                missing = set(load_tickers(ROSTER)) - completed_session_tickers(engine, profile_day)
+            finally:
+                engine.dispose()
+            if missing:
+                dispatch_asx_200(profile_day, missing)
+    except Exception as exc:
+        LOGGER.exception("ASX 200 profile catch-up audit or dispatch failed")
+        errors.append(exc)
     for name, day, due, send in jobs:
         if day is None or due is None or now < due + timedelta(minutes=10):
             continue

@@ -112,7 +112,7 @@ def test_save_bars_inserts_missing_rows_in_batches() -> None:
 def test_backfill_resumes_only_incomplete_tickers(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    symbols = ["QAN"] + [f"T{i:03}" for i in range(199)]
+    symbols = ["QAN"] + [f"T{i:03}" for i in range(198)]
     monkeypatch.setattr(backfill, "load_tickers", lambda path: symbols)
     monkeypatch.setattr(backfill, "read_progress", lambda path: (set(symbols[1:]), None))
     monkeypatch.setattr(backfill, "PacedSession", MagicMock())
@@ -139,7 +139,7 @@ def test_backfill_resumes_only_incomplete_tickers(
 def test_rate_limit_stops_backfill_without_marking_success(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    symbols = ["QAN"] + [f"T{i:03}" for i in range(199)]
+    symbols = ["QAN"] + [f"T{i:03}" for i in range(198)]
     monkeypatch.setattr(backfill, "load_tickers", lambda path: symbols)
     monkeypatch.setattr(backfill, "read_progress", lambda path: (set(symbols[1:]), None))
     monkeypatch.setattr(backfill, "PacedSession", MagicMock())

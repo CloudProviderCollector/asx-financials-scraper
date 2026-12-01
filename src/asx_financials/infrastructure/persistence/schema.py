@@ -21,6 +21,14 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 metadata = MetaData()
 
+profile_capture_leases = Table(
+    "profile_capture_leases",
+    metadata,
+    Column("name", String(80), primary_key=True),
+    Column("owner_id", String(36), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+)
+
 commodity_prices = Table(
     "commodity_prices",
     metadata,

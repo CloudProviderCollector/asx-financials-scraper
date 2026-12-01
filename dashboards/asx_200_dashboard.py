@@ -19,7 +19,7 @@ from asx_financials.infrastructure.persistence.schema import (
     raw_source_payloads,
 )
 
-ROSTER = Path(__file__).resolve().parents[1] / "data" / "asx200" / "asx200_20261122.csv"
+ROSTER = Path(__file__).resolve().parents[1] / "data" / "asx200" / "asx200_20261201.csv"
 SYDNEY = ZoneInfo("Australia/Sydney")
 
 
@@ -38,11 +38,11 @@ def load_roster(path: Path = ROSTER) -> dict[str, dict[str, str]]:
         rows = list(reader)
         roster = {row["ticker"]: row for row in rows}
     if (
-        len(rows) != 200
-        or len(roster) != 200
+        len(rows) != 199
+        or len(roster) != 199
         or any(not ticker or not row["name"] for ticker, row in roster.items())
     ):
-        raise ValueError("ASX 200 roster must contain 200 distinct named tickers")
+        raise ValueError("Active ASX 200 roster must contain 199 distinct named tickers")
     return roster
 
 
@@ -191,9 +191,7 @@ def summarize(
                     "forward_pe": forward,
                     "fetched_at": record["fetched_at"],
                     "quote_date": _quote_date(payload),
-                    "source": (
-                        "Weekend backfill" if record.get("session_date") else "Session capture"
-                    ),
+                    "source": ("Late capture" if record.get("session_date") else "Session capture"),
                 }
             )
         for ticker in sorted(roster.keys() - by_ticker.keys()):
@@ -247,17 +245,18 @@ def show_dashboard(
 
     selected = st.selectbox("Snapshot date (Australia/Sydney)", list(reversed(details)))
     row = next(item for item in history if item["date"] == selected)
+    roster_size = len(details[selected])
     st.caption(
-        "Fixed roster dated 2026-04-05 (Wikipedia constituent table, not verified current "
+        "Active roster derived from 2026-11-22 (not verified current "
         "or historical S&P index membership). Each date uses the latest stored Yahoo "
-        "profile fetched that Sydney day. Explicit weekend backfills retain their actual "
+        "profile fetched that Sydney day. Late captures retain their actual "
         "fetch time; their quote date can precede the session or be unavailable. "
         "Both are labeled below. "
         "Only positive P/E "
         "and market caps quoted in AUD contribute. Each P/E uses its own eligible "
         "market-cap denominator. "
         "An aggregate is hidden if 90% or more of the roster lacks eligible data "
-        "(20 or fewer of 200 stocks)."
+        "(90% or more missing)."
     )
     columns = st.columns(4)
     columns[0].metric(
@@ -268,11 +267,11 @@ def show_dashboard(
         "Market-cap weighted forward P/E",
         f"{row['forward_pe']:.2f}" if row["forward_pe"] else "N/A",
     )
-    columns[2].metric("Profiles / roster", f"{row['profiles']} / 200")
+    columns[2].metric("Profiles / roster", f"{row['profiles']} / {roster_size}")
     columns[3].metric("AUD market cap observed", f"${row['market_cap_aud']:,.0f}")
     if row["backfilled"]:
         uncertain = sum(
-            item["source"] == "Weekend backfill"
+            item["source"] == "Late capture"
             and (item["quote_date"] is None or item["quote_date"] != selected)
             for item in details[selected]
         )
@@ -304,7 +303,7 @@ def show_dashboard(
                 )
             )
         figure.update_layout(
-            xaxis_title="Session date (Sydney; weekend backfills labeled in table)",
+            xaxis_title="Session date (Sydney; late captures labeled in table)",
             yaxis_title="Market-cap weighted P/E",
             hovermode="x unified",
         )
@@ -338,7 +337,7 @@ def main() -> None:
         return
     show_index(prices)
     show_dashboard(*summarize(profiles, roster))
-    st.subheader("Dated 200-stock roster")
+    st.subheader(f"Dated {len(roster)}-stock roster")
     st.dataframe(pd.DataFrame(roster.values()), hide_index=True, width="stretch")
 
 

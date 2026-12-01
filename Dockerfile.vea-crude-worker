@@ -12,6 +12,8 @@ COPY src ./src
 COPY dashboards ./dashboards
 COPY workflows ./workflows
 COPY data/asx200/asx200_20260405.csv ./data/asx200/asx200_20260405.csv
+COPY data/asx200/asx200_20261122.csv ./data/asx200/asx200_20261122.csv
+COPY data/asx200/asx200_20261201.csv ./data/asx200/asx200_20261201.csv
 RUN uv sync --frozen --no-dev
 ENV PATH="/app/.venv/bin:$PATH"
 CMD ["python", "-m", "workflows.worker"]
