@@ -129,6 +129,34 @@ No historical point-in-time membership is available: choosing today's roster
 for an old period creates survivorship bias. This is a research backtest, not
 an investable return estimate.
 
+## ASX 200 price and volume signals
+
+Run the read-only backtest dashboard after loading daily stock bars and `^AXJO` snapshots:
+
+```powershell
+uv run streamlit run dashboards\asx_200_signal_dashboard.py
+```
+
+Over the five years ending on the latest overlapping stock/index session, a stock qualifies when its positive close **and** volume strictly exceed their averages over the 20 preceding index trading sessions with complete stock bars. A qualifying signal enters at the next session's stock open and exits at the open 20 sessions later; a stock cannot start a second trade while one is scheduled. Entries and exits require positive stock and index opens on the same dates, and incomplete stock sessions or unclosed positions are excluded from realized returns. The dashboard lists completed individual trades, profitability and win rates, and matched open-to-open `^AXJO` returns. It also shows the daily cross-sectional, tie-aware Spearman IC of the raw binary signal against 20-session-ahead stock returns less the same-date index return; IC uses all eligible stocks regardless of the trade cooldown and requires both signal classes. Subtracting a common index return cannot change cross-sectional return ranks, so the daily excess-return IC equals raw-return IC.
+
+This study uses the **November 2026 fixed TradingView/ETF roster**, not historical index membership; survivorship and membership bias affect past results. Unadjusted stock opens and closes can be distorted by splits; dividends, fees, spreads, slippage and taxes are not included. `^AXJO` is a price index, not an investable total-return fund. These are individual trades, not a portfolio equity curve: no Sharpe ratio or maximum drawdown is reported.
+
+The separate high-volume strategy dashboard uses the same five-year study window,
+benchmark comparison, binary-signal IC, and data limitations. It exits at the open
+20 trading sessions after entry:
+
+```powershell
+uv run streamlit run dashboards\asx_200_volume_spike_dashboard.py
+```
+
+Its signal requires today's close to be at least 5% above the prior trading session's
+close **and** today's volume to strictly exceed every volume in the preceding
+60 trading sessions (today excluded). A complete 60-session reference is required;
+missing or invalid stock bars reset
+the reference. The dashboard lists completed trades, daily IC, coverage, and the
+latest entry-pending candidates without changing the original 20-session-average
+strategy. Its IC uses 20-session forward returns.
+
 ## ASX gold miners vs gold futures
 
 Apply migrations (`uv run alembic upgrade head`), then run `uv run python -m asx_financials.download_exchange_rates` to backfill the longest Yahoo `AUDUSD=X` daily close history into PostgreSQL `exchange_rates`. The rate is **USD per AUD**; reruns update revised values. Run `uv run streamlit run dashboards\gold_miners_dashboard.py` as a standalone dashboard. The four upper charts compare stored NST, EVN, NEM, and PRU daily ASX closing share prices (AUD/share, left axis) against Yahoo `GC=F` COMEX gold futures closes converted to AUD/troy ounce (right axis). The AUD gold price is calculated on read as the USD gold close divided by the same-date AUD/USD rate; it is not separately stored. The available FX history begins in May 2006, so earlier gold closes and dates without matching rates are excluded, never forward-filled. Below each upper chart, ordinary least squares fits the stock close to the converted gold close on matching dates only and plots actual and estimated share prices. A further graph for each stock fits and plots actual and estimated closes over the last ten calendar years ending on that stock's latest matching close, or all available matched closes if shorter. The page shows the slope, intercept, sum of squared errors (SSE), mean squared error (MSE), root mean squared error (RMSE, in AUD/share), and number of matched observations for both fits; the full-history fit also shows RMSE divided by the latest available stock close (as a ratio and percentage, with the close date). The estimates are in-sample, not forecasts. These are unadjusted share closes and rolling futures prices, not gold spot prices. The dashboard reads PostgreSQL only; ingest each stock and download the `GC=F` commodity series and AUD/USD history first.
