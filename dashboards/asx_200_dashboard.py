@@ -165,20 +165,21 @@ def summarize(
     for day, by_ticker in sorted(daily.items()):
         rows = []
         total_cap = Decimal(0)
-        numerators = {"trailing": Decimal(0), "forward": Decimal(0)}
-        denominators = {"trailing": Decimal(0), "forward": Decimal(0)}
-        counts = {"trailing": 0, "forward": 0}
+        numerators = {"trailing": Decimal(0), "forward": Decimal(0), "book": Decimal(0)}
+        denominators = {"trailing": Decimal(0), "forward": Decimal(0), "book": Decimal(0)}
+        counts = {"trailing": 0, "forward": 0, "book": 0}
         for ticker, record in sorted(by_ticker.items()):
             payload = record["payload"]
             currency = payload.get("currency")
             cap = _positive(payload.get("marketCap")) if currency == "AUD" else None
             trailing = _positive(payload.get("trailingPE"))
             forward = _positive(payload.get("forwardPE"))
+            book = _positive(payload.get("priceToBook"))
             if cap is not None:
                 total_cap += cap
-                for key, pe in (("trailing", trailing), ("forward", forward)):
-                    if pe is not None:
-                        numerators[key] += cap * pe
+                for key, ratio in (("trailing", trailing), ("forward", forward), ("book", book)):
+                    if ratio is not None:
+                        numerators[key] += cap * ratio
                         denominators[key] += cap
                         counts[key] += 1
             rows.append(
@@ -189,6 +190,7 @@ def summarize(
                     "market_cap_aud": cap,
                     "trailing_pe": trailing,
                     "forward_pe": forward,
+                    "price_to_book": book,
                     "fetched_at": record["fetched_at"],
                     "quote_date": _quote_date(payload),
                     "source": ("Late capture" if record.get("session_date") else "Session capture"),
@@ -203,6 +205,7 @@ def summarize(
                     "market_cap_aud": None,
                     "trailing_pe": None,
                     "forward_pe": None,
+                    "price_to_book": None,
                     "fetched_at": None,
                     "quote_date": None,
                     "source": None,
@@ -224,6 +227,11 @@ def summarize(
                     )
                     for key in ("trailing", "forward")
                 },
+                "price_to_book": (
+                    numerators["book"] / denominators["book"]
+                    if counts["book"] * 10 > len(roster)
+                    else None
+                ),
                 **{f"{key}_count": counts[key] for key in counts},
                 **{
                     f"{key}_cap_coverage": (denominators[key] / total_cap if total_cap else None)
@@ -252,8 +260,8 @@ def show_dashboard(
         "profile fetched that Sydney day. Late captures retain their actual "
         "fetch time; their quote date can precede the session or be unavailable. "
         "Both are labeled below. "
-        "Only positive P/E "
-        "and market caps quoted in AUD contribute. Each P/E uses its own eligible "
+        "Only positive P/E, P/B "
+        "and market caps quoted in AUD contribute. Each ratio uses its own eligible "
         "market-cap denominator. "
         "An aggregate is hidden if 90% or more of the roster lacks eligible data "
         "(90% or more missing)."
@@ -285,7 +293,9 @@ def show_dashboard(
         f"Trailing: {row['trailing_count']} stocks, "
         f"{row['trailing_cap_coverage']:.1%} of observed AUD cap; "
         f"forward: {row['forward_count']} stocks, "
-        f"{row['forward_cap_coverage']:.1%} of observed AUD cap."
+        f"{row['forward_cap_coverage']:.1%} of observed AUD cap; "
+        f"P/B: {row['book_count']} stocks, "
+        f"{row['book_cap_coverage']:.1%} of observed AUD cap."
         if row["market_cap_aud"]
         else "No eligible AUD market caps on this date."
     )
@@ -310,12 +320,34 @@ def show_dashboard(
         st.plotly_chart(figure, width="stretch")
     else:
         st.info("No dates have enough eligible stocks to display a weighted P/E.")
+    st.subheader("Market-cap weighted P/B")
+    if any(item["price_to_book"] is not None for item in history):
+        book_figure = go.Figure(
+            go.Scatter(
+                x=[item["date"] for item in history],
+                y=[
+                    float(item["price_to_book"]) if item["price_to_book"] is not None else None
+                    for item in history
+                ],
+                name="P/B",
+                mode="lines+markers",
+                connectgaps=False,
+            )
+        )
+        book_figure.update_layout(
+            xaxis_title="Session date (Sydney; late captures labeled in table)",
+            yaxis_title="Market-cap weighted P/B",
+            hovermode="x unified",
+        )
+        st.plotly_chart(book_figure, width="stretch")
+    else:
+        st.info("No dates have enough eligible stocks to display a weighted P/B.")
     st.subheader("Daily coverage and valuations")
     st.dataframe(pd.DataFrame(history), hide_index=True, width="stretch")
     st.subheader(f"Constituents observed on {selected}")
     st.dataframe(pd.DataFrame(details[selected]), hide_index=True, width="stretch")
     st.caption(
-        "Missing profiles, non-AUD or absent market caps, and missing/nonpositive P/E "
+        "Missing profiles, non-AUD or absent market caps, and missing/nonpositive P/E or P/B "
         "are excluded. Coverage is against observed AUD market cap, not the entire index; "
         "these averages are not an official S&P index valuation."
     )

@@ -75,11 +75,20 @@ def test_uses_latest_profile_each_sydney_day_and_separate_eligible_denominators(
     roster = {ticker: {"name": ticker} for ticker in ("AAA", "BBB", "CCC", "DDD")}
     profiles = [
         _profile("AAA", 10, 2, marketCap=100, trailingPE=10, forwardPE=8),
-        _profile("AAA", 10, 3, marketCap=100, trailingPE=20, forwardPE=None),
-        _profile("BBB", 10, 2, marketCap=300, trailingPE=40, forwardPE=16),
-        _profile("CCC", 10, 2, marketCap=100, trailingPE=-1, forwardPE=4, currency="USD"),
-        _profile("DDD", 10, 2, marketCap=0, trailingPE=30, forwardPE=3),
-        _profile("AAA", 11, 2, marketCap=100, trailingPE=None, forwardPE=12),
+        _profile("AAA", 10, 3, marketCap=100, trailingPE=20, forwardPE=None, priceToBook=2),
+        _profile("BBB", 10, 2, marketCap=300, trailingPE=40, forwardPE=16, priceToBook=4),
+        _profile(
+            "CCC",
+            10,
+            2,
+            marketCap=100,
+            trailingPE=-1,
+            forwardPE=4,
+            priceToBook=9,
+            currency="USD",
+        ),
+        _profile("DDD", 10, 2, marketCap=0, trailingPE=30, forwardPE=3, priceToBook=5),
+        _profile("AAA", 11, 2, marketCap=100, trailingPE=None, forwardPE=12, priceToBook="NaN"),
     ]
     history, details = dashboard.summarize(profiles, roster)
     assert len(history) == 2
@@ -88,10 +97,15 @@ def test_uses_latest_profile_each_sydney_day_and_separate_eligible_denominators(
     assert history[0]["trailing_count"] == 2
     assert history[0]["forward_count"] == 1
     assert history[0]["forward_cap_coverage"] == Decimal("0.75")
+    assert history[0]["price_to_book"] == Decimal("3.5")
+    assert history[0]["book_count"] == 2
+    assert history[0]["book_cap_coverage"] == 1
     assert history[0]["profiles"] == 4
     assert details[history[0]["date"]][0]["forward_pe"] is None
     assert history[1]["trailing_pe"] is None
     assert history[1]["forward_pe"] == 12
+    assert history[1]["price_to_book"] is None
+    assert details[history[1]["date"]][0]["price_to_book"] is None
     assert history[1]["profiles"] == 1
     assert len(details[history[1]["date"]]) == 4
     assert details[history[1]["date"]][1]["fetched_at"] is None
@@ -172,21 +186,27 @@ def test_suppresses_pe_at_90_percent_missing_and_retains_independent_coverage() 
         for ticker in list(roster)[:20]
     ]
     profiles.append(_profile("T020", 11, 2, marketCap=100, trailingPE=10))
+    for profile in profiles:
+        profile["payload"]["priceToBook"] = 4
+    profiles[-1]["payload"]["priceToBook"] = 8
     history, details = dashboard.summarize(profiles, roster)
 
     assert history[0]["trailing_count"] == history[0]["forward_count"] == 20
     assert history[0]["trailing_pe"] is None
     assert history[0]["forward_pe"] is None
+    assert history[0]["price_to_book"] is None
     assert history[1]["trailing_count"] == 21
     assert history[1]["trailing_pe"] == 10
     assert history[1]["forward_count"] == 20
     assert history[1]["forward_pe"] is None
+    assert history[1]["book_count"] == 21
+    assert history[1]["price_to_book"] == Decimal(88) / 21
     assert len(details[history[0]["date"]]) == 200
     with patch.object(dashboard, "st") as streamlit:
         streamlit.selectbox.return_value = history[0]["date"]
         dashboard.show_dashboard(history[:1], {history[0]["date"]: details[history[0]["date"]]})
     streamlit.plotly_chart.assert_not_called()
-    streamlit.info.assert_called_once()
+    assert streamlit.info.call_count == 2
 
 
 def test_loads_only_roster_company_profiles() -> None:
@@ -205,7 +225,7 @@ def test_renders_two_series_and_missing_values_without_backfill() -> None:
     roster = {"AAA": {"name": "AAA"}}
     history, details = dashboard.summarize(
         [
-            _profile("AAA", 10, 12, marketCap=100, trailingPE=10),
+            _profile("AAA", 10, 12, marketCap=100, trailingPE=10, priceToBook=2),
             _profile("AAA", 11, 12, marketCap=100, forwardPE=9),
         ],
         roster,
@@ -213,6 +233,9 @@ def test_renders_two_series_and_missing_values_without_backfill() -> None:
     with patch.object(dashboard, "st") as streamlit:
         streamlit.selectbox.return_value = history[-1]["date"]
         dashboard.show_dashboard(history, details)
-    figure = streamlit.plotly_chart.call_args.args[0]
-    assert [list(trace.y) for trace in figure.data] == [[10.0, None], [None, 9.0]]
-    assert all(not trace.connectgaps for trace in figure.data)
+    pe_figure, book_figure = [call.args[0] for call in streamlit.plotly_chart.call_args_list]
+    assert [list(trace.y) for trace in pe_figure.data] == [[10.0, None], [None, 9.0]]
+    assert all(not trace.connectgaps for trace in pe_figure.data)
+    assert list(book_figure.data[0].y) == [2.0, None]
+    assert book_figure.layout.yaxis.title.text == "Market-cap weighted P/B"
+    assert not book_figure.data[0].connectgaps
