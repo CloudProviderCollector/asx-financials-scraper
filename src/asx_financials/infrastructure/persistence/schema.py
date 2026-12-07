@@ -8,6 +8,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     MetaData,
@@ -20,6 +21,25 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 
 metadata = MetaData()
+
+asx_listed_companies_snapshots = Table(
+    "asx_listed_companies_snapshots",
+    metadata,
+    Column("snapshot_id", BigInteger, Identity(), primary_key=True),
+    Column("snapshot_date", Date, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("source_url", Text, nullable=False),
+    Column("companies", JSONB, nullable=False),
+    Column("content_hash", String(64), nullable=False),
+    Column("fetched_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("version > 0", name="ck_asx_listed_companies_version"),
+)
+Index(
+    "uq_asx_listed_companies_date_version",
+    asx_listed_companies_snapshots.c.snapshot_date,
+    asx_listed_companies_snapshots.c.version,
+    unique=True,
+)
 
 profile_capture_leases = Table(
     "profile_capture_leases",

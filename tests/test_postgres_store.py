@@ -4,6 +4,7 @@ import os
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from alembic import command
@@ -12,6 +13,7 @@ from dashboards.dashboard import load_ticker_data
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DataError, IntegrityError
+from workflows.asx_listed_companies_workflow import snapshot as snapshot_listed_companies
 
 from asx_financials.domain.enums import IngestionRunStatus, StatementFrequency, StatementType
 from asx_financials.domain.models import (
@@ -27,6 +29,7 @@ from asx_financials.domain.value_objects import AsxTicker
 from asx_financials.infrastructure.persistence import capture_lease
 from asx_financials.infrastructure.persistence.capture_lease import LEASE_NAME, CaptureLease
 from asx_financials.infrastructure.persistence.schema import (
+    asx_listed_companies_snapshots,
     corporate_actions,
     daily_prices,
     financial_facts,
@@ -36,6 +39,32 @@ from asx_financials.infrastructure.persistence.schema import (
     tickers,
 )
 from asx_financials.infrastructure.persistence.store import PostgresFinancialDataStore
+
+
+def test_listed_companies_versioned_json_snapshots(database) -> None:
+    def csv(name: str, stamp: str) -> bytes:
+        return (
+            f"ASX listed companies as at {stamp}\n\n"
+            "Company name,ASX code,GICS industry group\n"
+            f'"{name}","BHP","Materials"\n'
+        ).encode()
+
+    first = datetime(2026, 12, 7, 17, tzinfo=ZoneInfo("Australia/Sydney"))
+    first_id = snapshot_listed_companies(csv("BHP", "Monday"), first, database)
+    assert first_id is not None
+    assert snapshot_listed_companies(csv("BHP", "Tuesday"), first, database) is None
+    second_id = snapshot_listed_companies(csv("BHP Ltd", "Tuesday"), first, database)
+    assert second_id is not None
+    with database.connect() as connection:
+        rows = connection.execute(
+            select(asx_listed_companies_snapshots).order_by(
+                asx_listed_companies_snapshots.c.snapshot_id
+            )
+        ).all()
+    assert [(row.snapshot_date, row.version, row.companies[0]["company_name"]) for row in rows] == [
+        (date(2026, 12, 7), 1, "BHP"),
+        (date(2026, 12, 7), 2, "BHP Ltd"),
+    ]
 
 
 def test_expired_capture_lease_is_taken_over_and_fences_old_owner(database) -> None:
