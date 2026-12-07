@@ -1,10 +1,10 @@
 """Scheduling, idempotency, and alert behavior for the VEA/Brent monitor."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from hatchet_sdk.clients.rest.models import V1TaskStatus
@@ -19,6 +19,51 @@ def test_calendar_counts_asx_sessions_not_calendar_days() -> None:
     assert workflow.missing_sessions(date(2026, 1, 2), date(2026, 1, 9)) == 5
     assert workflow.missing_sessions(date(2026, 1, 5), date(2026, 1, 9)) == 4
     assert workflow.missing_sessions(date(2026, 1, 9), date(2026, 1, 9)) == 0
+
+
+@pytest.mark.parametrize(
+    ("month", "due_hour"),
+    [(1, 6), (7, 7)],
+)
+def test_evaluation_targets_today_only_after_sydney_5pm(month: int, due_hour: int) -> None:
+    day = date(2026, month, 5 if month == 1 else 6)
+    due = workflow.evaluation_due(day)
+    assert due.hour == due_hour
+    assert workflow.evaluation_session(due) == day
+    assert workflow.evaluation_session(due - timedelta(minutes=1)) < day
+
+
+def test_cron_skips_wrong_dst_hour_and_targets_same_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callbacks = {}
+    client = Mock()
+    job = Mock()
+    job.task.side_effect = lambda **kwargs: (
+        lambda callback: callbacks.setdefault("monitor", callback)
+    )
+    client.workflow.return_value = job
+    workflow.register_workflow(client)
+    monitor = callbacks["monitor"]
+    evaluate = Mock()
+    engine = Mock()
+    monkeypatch.setattr(workflow, "evaluate", evaluate)
+    monkeypatch.setattr(workflow, "create_engine", lambda *args, **kwargs: engine)
+    monkeypatch.setattr(workflow, "get_settings", lambda: SimpleNamespace(database_url="test"))
+
+    class FrozenDateTime(datetime):
+        current = datetime(2026, 7, 6, 6, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return cls.current
+
+    monkeypatch.setattr(workflow, "datetime", FrozenDateTime)
+    assert monitor(workflow.CheckInput(), None) == {"skipped": "outside 17:00 Australia/Sydney"}
+    evaluate.assert_not_called()
+    FrozenDateTime.current = datetime(2026, 7, 6, 7, tzinfo=UTC)
+    assert monitor(workflow.CheckInput(), None) == {"target": "2026-07-06"}
+    evaluate.assert_called_once_with(engine, date(2026, 7, 6))
 
 
 def test_dispatch_passes_target_to_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -68,7 +113,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
     assert registered[1].idempotency.key_expression == 'input.date + ":" + input.missing'
     assert registered[2].idempotency.key_expression == '"asx-200-index-capture:" + input.date'
     assert [item.crons for item in registered] == [
-        ["0 23 * * *"],
+        ["0 6 * * *", "0 7 * * *"],
         ["0 7 * * *"],
         ["0 7 * * *"],
         ["10,25,40,55 * * * *"],
@@ -151,7 +196,7 @@ def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatc
         ),
         (
             datetime(2026, 7, 6, 17, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate"],
+            [],
         ),
         (
             datetime(2026, 7, 6, 17, 10, tzinfo=workflow.SYDNEY),
@@ -159,7 +204,7 @@ def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatc
         ),
         (
             datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate"],
+            [],
         ),
         (
             datetime(2026, 11, 12, 18, tzinfo=workflow.SYDNEY),
@@ -260,6 +305,21 @@ def test_run_audit_ignores_old_or_other_workflow_and_paginates() -> None:
         client, "asx-200-profile-capture", date(2026, 11, 12), due, due.replace(hour=8)
     )
     assert client.runs.list.call_args.kwargs["offset"] == 100
+
+
+def test_skipped_dst_cron_does_not_count_as_completed_evaluation() -> None:
+    due = workflow.evaluation_due(date(2026, 11, 12))
+    run = _run(
+        "vea-crude-evaluate",
+        V1TaskStatus.COMPLETED,
+        due.replace(hour=due.hour + 1),
+        output={"monitor": {"skipped": "outside 17:00 Australia/Sydney"}},
+    )
+    client = Mock()
+    client.runs.list.return_value.rows = [run]
+    assert not catch_up._has_success_or_active_run(
+        client, "vea-crude-evaluate", date(2026, 11, 12), due, run.created_at
+    )
 
 
 def test_run_audit_rejects_successful_unidentified_cron_run() -> None:
@@ -402,6 +462,23 @@ def test_telegram_rejection_and_success(monkeypatch: pytest.MonkeyPatch) -> None
     post.side_effect = workflow.requests.Timeout("timeout")
     with pytest.raises(RuntimeError, match="Telegram delivery failed"):
         workflow.telegram("sell")
+
+
+def test_missing_same_day_close_does_not_complete_or_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = date(2026, 12, 7)
+    engine = MagicMock()
+    connection = engine.connect.return_value.__enter__.return_value
+    connection.scalar.side_effect = [True, False]
+    monkeypatch.setattr(workflow, "refresh_prices", Mock())
+    monkeypatch.setattr(workflow, "latest_dates", lambda engine: (target, date(2026, 12, 4)))
+    signals = Mock()
+    monkeypatch.setattr(workflow, "latest_strategy_signals", signals)
+    with pytest.raises(RuntimeError, match="not both published yet"):
+        workflow.evaluate(engine, target)
+    signals.assert_not_called()
+    engine.begin.assert_not_called()
 
 
 def test_stale_feed_alert_is_once_per_observation(

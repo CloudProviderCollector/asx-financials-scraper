@@ -2,7 +2,7 @@
 
 import logging
 import os
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -23,13 +23,19 @@ CALENDAR = xcals.get_calendar("XASX")
 LOCK_ID = 992637411
 
 
-def yesterday(now: datetime | None = None) -> date:
-    return (now or datetime.now(UTC)).astimezone(SYDNEY).date() - timedelta(days=1)
-
-
 def target_session(day: date) -> date:
-    """Last completed ASX session on or before yesterday."""
+    """Last ASX session on or before day."""
     return CALENDAR.date_to_session(day.isoformat(), direction="previous").date()
+
+
+def evaluation_session(now: datetime) -> date:
+    local = now.astimezone(SYDNEY)
+    candidate = local.date() if local.hour >= 17 else local.date() - timedelta(days=1)
+    return target_session(candidate)
+
+
+def evaluation_due(day: date) -> datetime:
+    return datetime.combine(day, time(17), SYDNEY).astimezone(UTC)
 
 
 def missing_sessions(latest: date | None, through: date) -> int:
@@ -124,6 +130,12 @@ def evaluate(engine: Engine, target: date) -> None:
                         f"{name} price missing for {count} ASX sessions through {target}; "
                         f"last published: {last_date or 'none'}.",
                     )
+            if refresh_error is None and (
+                vea_date is None or vea_date < target or brent_date is None or brent_date < target
+            ):
+                raise RuntimeError(
+                    f"VEA/Brent closes for {target} are not both published yet; retry later"
+                )
             shares, oil, opens = load_prices(engine)
             shares = [(day, value) for day, value in shares if day <= target]
             oil = [(day, value) for day, value in oil if day <= target]
@@ -166,7 +178,7 @@ class CheckInput(BaseModel):
 def register_workflow(hatchet: Hatchet) -> Any:
     job = hatchet.workflow(
         name="vea-crude-evaluate",
-        on_crons=["0 23 * * *"],
+        on_crons=["0 6 * * *", "0 7 * * *"],
         cron_input=CheckInput(),
         input_validator=CheckInput,
         idempotency=StatusBasedIdempotencyConfig(
@@ -177,7 +189,10 @@ def register_workflow(hatchet: Hatchet) -> Any:
 
     @job.task()
     def monitor(input: CheckInput, ctx: Any) -> dict[str, str]:
-        day = date.fromisoformat(input.date) if input.date else target_session(yesterday())
+        now = datetime.now(UTC)
+        if not input.date and now.astimezone(SYDNEY).hour != 17:
+            return {"skipped": "outside 17:00 Australia/Sydney"}
+        day = date.fromisoformat(input.date) if input.date else evaluation_session(now)
         engine = create_engine(get_settings().database_url, pool_pre_ping=True)
         try:
             evaluate(engine, day)
