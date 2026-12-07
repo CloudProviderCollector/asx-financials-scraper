@@ -23,7 +23,7 @@ from workflows.asx_200_profiles_workflow import (
 )
 from workflows.asx_200_profiles_workflow import CaptureInput as Asx200Input
 from workflows.asx_listed_companies_workflow import SnapshotInput
-from workflows.vea_crude_workflow import CheckInput, target_session, yesterday
+from workflows.vea_crude_workflow import CheckInput, evaluation_due, evaluation_session
 
 LOGGER = logging.getLogger(__name__)
 job: Any = None
@@ -114,6 +114,8 @@ def _run_target(run: Any, name: str) -> str | None:
     }[name]
     output = run.output.get("target", run.output.get(task, {}))
     if isinstance(output, dict):
+        if name == "vea-crude-evaluate" and output.get("skipped"):
+            return None
         output = output.get("target")
     if isinstance(output, str):
         return output
@@ -124,7 +126,7 @@ def _run_target(run: Any, name: str) -> str | None:
         return date.fromisoformat(data["date"]).isoformat()
     if run.status in (V1TaskStatus.QUEUED, V1TaskStatus.RUNNING):
         if name == "vea-crude-evaluate":
-            return target_session(yesterday(run.created_at)).isoformat()
+            return evaluation_session(run.created_at).isoformat()
         if name == "asx-200-profile-capture":
             return latest_closed_session(run.created_at).isoformat()
         day = session_today(run.created_at)
@@ -163,7 +165,7 @@ def _has_success_or_active_run(
 
 def run_catch_up(hatchet: Hatchet, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
-    vea_day = target_session(yesterday(now))
+    vea_day = evaluation_session(now)
     asx_200_day = session_today(now)
     profile_day = latest_closed_session(now)
     local = now.astimezone(SYDNEY)
@@ -172,7 +174,7 @@ def run_catch_up(hatchet: Hatchet, now: datetime | None = None) -> None:
     )
     listing_due = datetime.combine(listing_day, clock_time(17), SYDNEY).astimezone(UTC)
     jobs = (
-        ("vea-crude-evaluate", vea_day, _due(vea_day, 23), lambda: dispatch(vea_day)),
+        ("vea-crude-evaluate", vea_day, evaluation_due(vea_day), lambda: dispatch(vea_day)),
         (
             "asx-200-index-capture",
             asx_200_day,
