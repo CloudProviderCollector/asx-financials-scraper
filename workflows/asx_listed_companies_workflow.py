@@ -4,7 +4,7 @@ import base64
 import csv
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from io import StringIO
 from typing import Any
 from urllib.request import Request, urlopen
@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 from hatchet_sdk import Hatchet
+from hatchet_sdk.types.idempotency import StatusBasedIdempotencyConfig
+from pydantic import BaseModel
 
 from asx_financials.application.services import DEFAULT_ASX_LISTED_COMPANIES_URL
 from asx_financials.infrastructure.providers.asx_listed_companies_provider import (
@@ -23,6 +25,10 @@ SYDNEY = ZoneInfo("Australia/Sydney")
 REPO = "CloudProviderCollector/asx-financials-scraper"
 SNAPSHOT_DIR = "data/asx-listed-companies"
 API = f"https://api.github.com/repos/{REPO}"
+
+
+class SnapshotInput(BaseModel):
+    date: str = ""
 
 
 def company_rows(content: bytes) -> tuple[tuple[str, ...], ...]:
@@ -154,14 +160,27 @@ def register_workflow(hatchet: Hatchet) -> Any:
     job = hatchet.workflow(
         name="asx-listed-companies-snapshot",
         on_crons=["0 6,7 * * *"],
+        cron_input=SnapshotInput(),
+        input_validator=SnapshotInput,
+        idempotency=StatusBasedIdempotencyConfig(
+            key_expression='"asx-listed-companies-snapshot:" + input.date',
+            fallback_ttl=timedelta(days=2),
+        ),
         concurrency=1,
     )
 
     @job.task(execution_timeout=timedelta(minutes=5))
-    def snapshot_task(input: Any, ctx: Any) -> dict[str, str | None]:
+    def snapshot_task(input: SnapshotInput, ctx: Any) -> dict[str, str | None]:
         now = datetime.now(UTC)
-        if now.astimezone(SYDNEY).hour != 17:
-            return {"path": None}
-        return {"path": check(now)}
+        local = now.astimezone(SYDNEY)
+        if input.date:
+            target = date.fromisoformat(input.date)
+            if target > local.date() or (target == local.date() and local.hour < 17):
+                raise ValueError(f"ASX snapshot catch-up for {target} is not due")
+        else:
+            if local.hour != 17:
+                return {"target": None, "path": None}
+            target = local.date()
+        return {"target": target.isoformat(), "path": check(now)}
 
     return job

@@ -151,5 +151,32 @@ def test_cron_runs_only_at_sydney_five(
     workflow.register_workflow(client)
     assert client.workflow.call_args.kwargs["on_crons"] == ["0 6,7 * * *"]
     assert len(callbacks) == 1
-    assert callbacks[0](None, None) == {"path": "saved" if expected else None}
+    assert callbacks[0](workflow.SnapshotInput(), None) == {
+        "target": f"2026-{month:02d}-07" if expected else None,
+        "path": "saved" if expected else None,
+    }
     assert workflow.check.call_count == int(expected)
+
+
+def test_catch_up_input_runs_after_its_scheduled_sydney_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return datetime(2026, 12, 8, 2, tzinfo=UTC)
+
+    callbacks: list[Any] = []
+    job = Mock()
+    job.task.side_effect = lambda **kwargs: lambda callback: callbacks.append(callback) or callback
+    client = Mock(workflow=Mock(return_value=job))
+    monkeypatch.setattr(workflow, "datetime", Clock)
+    monkeypatch.setattr(workflow, "check", Mock(return_value=None))
+    workflow.register_workflow(client)
+    assert callbacks[0](workflow.SnapshotInput(date="2026-12-07"), None) == {
+        "target": "2026-12-07",
+        "path": None,
+    }
+    workflow.check.assert_called_once()
+    with pytest.raises(ValueError, match="not due"):
+        callbacks[0](workflow.SnapshotInput(date="2026-12-08"), None)

@@ -23,7 +23,7 @@ def register_workflows() -> tuple[Hatchet, list[Any]]:
     asx_200 = register_asx_200(hatchet)
     index = register_asx_200_index(hatchet)
     listed_companies = register_listed_companies(hatchet)
-    scheduler = catch_up.register_workflow(hatchet, vea, asx_200, index)
+    scheduler = catch_up.register_workflow(hatchet, vea, asx_200, index, listed_companies)
     return hatchet, [vea, asx_200, index, listed_companies, scheduler]
 
 
