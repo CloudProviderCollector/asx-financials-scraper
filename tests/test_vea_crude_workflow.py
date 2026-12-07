@@ -62,6 +62,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         "vea-crude-evaluate",
         "asx-200-profile-capture",
         "asx-200-index-capture",
+        "asx-listed-companies-snapshot",
         "market-catch-up",
     ]
     assert registered[0].idempotency.key_expression == "input.date"
@@ -71,6 +72,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         ["0 23 * * *"],
         ["0 7 * * *"],
         ["0 7 * * *"],
+        ["0 6,7 * * *"],
         ["10,25,40,55 * * * *"],
     ]
 
