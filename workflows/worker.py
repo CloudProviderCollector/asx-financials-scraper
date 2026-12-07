@@ -11,6 +11,7 @@ from hatchet_sdk import Hatchet
 from workflows import catch_up
 from workflows.asx_200_index_workflow import register_workflow as register_asx_200_index
 from workflows.asx_200_profiles_workflow import register_workflows as register_asx_200
+from workflows.asx_listed_companies_workflow import register_workflow as register_listed_companies
 from workflows.vea_crude_workflow import register_workflow as register_vea
 
 LOGGER = logging.getLogger(__name__)
@@ -21,8 +22,9 @@ def register_workflows() -> tuple[Hatchet, list[Any]]:
     vea = register_vea(hatchet)
     asx_200 = register_asx_200(hatchet)
     index = register_asx_200_index(hatchet)
-    scheduler = catch_up.register_workflow(hatchet, vea, asx_200, index)
-    return hatchet, [vea, asx_200, index, scheduler]
+    listed_companies = register_listed_companies(hatchet)
+    scheduler = catch_up.register_workflow(hatchet, vea, asx_200, index, listed_companies)
+    return hatchet, [vea, asx_200, index, listed_companies, scheduler]
 
 
 def main() -> None:

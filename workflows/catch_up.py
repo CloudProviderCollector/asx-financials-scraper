@@ -22,18 +22,23 @@ from workflows.asx_200_profiles_workflow import (
     session_today,
 )
 from workflows.asx_200_profiles_workflow import CaptureInput as Asx200Input
+from workflows.asx_listed_companies_workflow import SnapshotInput
 from workflows.vea_crude_workflow import CheckInput, evaluation_due, evaluation_session
 
 LOGGER = logging.getLogger(__name__)
 job: Any = None
 asx_200_job: Any = None
 index_job: Any = None
+listed_companies_job: Any = None
 
 
-def register_workflow(hatchet: Hatchet, vea: Any, asx_200: Any, index: Any) -> Any:
-    global job, asx_200_job, index_job
+def register_workflow(
+    hatchet: Hatchet, vea: Any, asx_200: Any, index: Any, listed_companies: Any
+) -> Any:
+    global job, asx_200_job, index_job, listed_companies_job
     job, asx_200_job = vea, asx_200
     index_job = index
+    listed_companies_job = listed_companies
     scheduler = hatchet.workflow(name="market-catch-up", on_crons=["10,25,40,55 * * * *"])
 
     @scheduler.task()
@@ -70,11 +75,38 @@ def dispatch_index(now: datetime) -> None:
         LOGGER.info("ASX 200 index capture for %s is already queued or running", day)
 
 
+def dispatch_listed_companies(day: date) -> None:
+    try:
+        listed_companies_job.run(input=SnapshotInput(date=day.isoformat()), wait_for_result=False)
+    except IdempotencyCollisionError:
+        LOGGER.info("ASX listed-company snapshot for %s is already queued or running", day)
+
+
 def _due(day: date, hour: int) -> datetime:
     return datetime.combine(day, clock_time(hour), UTC)
 
 
 def _run_target(run: Any, name: str) -> str | None:
+    if name == "asx-listed-companies-snapshot":
+        has_output = "target" in run.output or "snapshot_task" in run.output
+        output = run.output.get("target", run.output.get("snapshot_task", {}))
+        if isinstance(output, dict):
+            output = output.get("target")
+        if isinstance(output, str):
+            return output
+        data = run.input.get("input", {})
+        if not isinstance(data, dict):
+            raise ValueError(f"{name} run has invalid input")
+        if data.get("date"):
+            return date.fromisoformat(data["date"]).isoformat()
+        if run.status in (V1TaskStatus.QUEUED, V1TaskStatus.RUNNING):
+            local = run.created_at.astimezone(SYDNEY)
+            return local.date().isoformat() if local.hour == 17 else None
+        if run.status == V1TaskStatus.COMPLETED and not has_output:
+            raise ValueError(f"{name} cron run has no target in its output")
+        if run.status == V1TaskStatus.COMPLETED and output is not None:
+            raise ValueError(f"{name} run has invalid target output")
+        return None
     task = {
         "vea-crude-evaluate": "monitor",
         "asx-200-profile-capture": "capture_task",
@@ -136,6 +168,11 @@ def run_catch_up(hatchet: Hatchet, now: datetime | None = None) -> None:
     vea_day = evaluation_session(now)
     asx_200_day = session_today(now)
     profile_day = latest_closed_session(now)
+    local = now.astimezone(SYDNEY)
+    listing_day = (
+        local.date() if (local.hour, local.minute) >= (17, 10) else local.date() - timedelta(days=1)
+    )
+    listing_due = datetime.combine(listing_day, clock_time(17), SYDNEY).astimezone(UTC)
     jobs = (
         ("vea-crude-evaluate", vea_day, evaluation_due(vea_day), lambda: dispatch(vea_day)),
         (
@@ -143,6 +180,12 @@ def run_catch_up(hatchet: Hatchet, now: datetime | None = None) -> None:
             asx_200_day,
             _due(asx_200_day, 7) if asx_200_day else None,
             lambda: dispatch_index(now),
+        ),
+        (
+            "asx-listed-companies-snapshot",
+            listing_day,
+            listing_due,
+            lambda: dispatch_listed_companies(listing_day),
         ),
     )
     errors: list[Exception] = []

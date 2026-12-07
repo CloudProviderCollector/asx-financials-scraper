@@ -107,6 +107,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         "vea-crude-evaluate",
         "asx-200-profile-capture",
         "asx-200-index-capture",
+        "asx-listed-companies-snapshot",
         "market-catch-up",
     ]
     assert registered[0].idempotency.key_expression == "input.date"
@@ -116,6 +117,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         ["0 6 * * *", "0 7 * * *"],
         ["0 7 * * *"],
         ["0 7 * * *"],
+        ["0 6,7 * * *"],
         ["10,25,40,55 * * * *"],
     ]
 
@@ -133,6 +135,7 @@ def test_catch_up_dispatches_each_missing_run_and_reports_failure(
     monkeypatch.setattr(catch_up, "dispatch", fail)
     monkeypatch.setattr(catch_up, "dispatch_asx_200", lambda day, missing: calls.append("ASX 200"))
     monkeypatch.setattr(catch_up, "dispatch_index", lambda now: calls.append("INDEX"))
+    monkeypatch.setattr(catch_up, "dispatch_listed_companies", lambda day: calls.append("LISTINGS"))
     monkeypatch.setattr(catch_up, "create_engine", lambda *args, **kwargs: Mock())
     monkeypatch.setattr(catch_up, "get_settings", lambda: SimpleNamespace(database_url="test"))
     monkeypatch.setattr(catch_up, "load_tickers", lambda path: ["CBA"])
@@ -140,7 +143,7 @@ def test_catch_up_dispatches_each_missing_run_and_reports_failure(
     monkeypatch.setattr(catch_up, "_has_success_or_active_run", lambda *args, **kwargs: False)
     with pytest.raises(ExceptionGroup, match="Market catch-up dispatch failed"):
         catch_up.run_catch_up(client, datetime(2026, 11, 12, 20, 10, tzinfo=workflow.SYDNEY))
-    assert calls == ["ASX 200", "VEA", "INDEX"]
+    assert calls == ["ASX 200", "VEA", "INDEX", "LISTINGS"]
 
 
 def test_asx_200_dispatch_uses_target_and_missing_fingerprint(
@@ -165,6 +168,24 @@ def test_index_dispatch_uses_date_key_and_skips_before_close(
         "input": catch_up.IndexInput(date="2026-11-12"),
         "wait_for_result": False,
     }
+
+
+def test_listed_companies_dispatch_deduplicates_but_surfaces_other_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Mock()
+    monkeypatch.setattr(catch_up, "listed_companies_job", job)
+    day = date(2026, 12, 7)
+    catch_up.dispatch_listed_companies(day)
+    job.run.assert_called_once_with(
+        input=catch_up.SnapshotInput(date="2026-12-07"),
+        wait_for_result=False,
+    )
+    job.run.side_effect = IdempotencyCollisionError("already running")
+    catch_up.dispatch_listed_companies(day)
+    job.run.side_effect = RuntimeError("Hatchet unavailable")
+    with pytest.raises(RuntimeError, match="Hatchet unavailable"):
+        catch_up.dispatch_listed_companies(day)
 
 
 def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -192,35 +213,59 @@ def test_scheduler_runs_catch_up_every_15_minutes(monkeypatch: pytest.MonkeyPatc
     [
         (
             datetime(2026, 7, 6, 16, tzinfo=workflow.SYDNEY),
-            ["asx-200-profile-capture", "vea-crude-evaluate"],
+            [
+                "asx-200-profile-capture",
+                "vea-crude-evaluate",
+                "asx-listed-companies-snapshot",
+            ],
         ),
         (
             datetime(2026, 7, 6, 17, tzinfo=workflow.SYDNEY),
-            [],
+            ["asx-listed-companies-snapshot"],
         ),
         (
             datetime(2026, 7, 6, 17, 10, tzinfo=workflow.SYDNEY),
-            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
+            [
+                "asx-200-profile-capture",
+                "vea-crude-evaluate",
+                "asx-200-index-capture",
+                "asx-listed-companies-snapshot",
+            ],
         ),
         (
             datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY),
-            [],
+            ["asx-listed-companies-snapshot"],
         ),
         (
             datetime(2026, 11, 12, 18, tzinfo=workflow.SYDNEY),
-            ["vea-crude-evaluate"],
+            ["vea-crude-evaluate", "asx-listed-companies-snapshot"],
         ),
         (
             datetime(2026, 11, 12, 18, 10, tzinfo=workflow.SYDNEY),
-            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
+            [
+                "asx-200-profile-capture",
+                "vea-crude-evaluate",
+                "asx-200-index-capture",
+                "asx-listed-companies-snapshot",
+            ],
         ),
         (
             datetime(2026, 11, 12, 20, tzinfo=workflow.SYDNEY),
-            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
+            [
+                "asx-200-profile-capture",
+                "vea-crude-evaluate",
+                "asx-200-index-capture",
+                "asx-listed-companies-snapshot",
+            ],
         ),
         (
             datetime(2026, 11, 12, 20, 10, tzinfo=workflow.SYDNEY),
-            ["asx-200-profile-capture", "vea-crude-evaluate", "asx-200-index-capture"],
+            [
+                "asx-200-profile-capture",
+                "vea-crude-evaluate",
+                "asx-200-index-capture",
+                "asx-listed-companies-snapshot",
+            ],
         ),
     ],
 )
@@ -235,6 +280,24 @@ def test_catch_up_waits_for_each_daily_utc_schedule(
     )
     catch_up.run_catch_up(Mock(), now.astimezone(UTC))
     assert checked == expected
+
+
+def test_listing_catch_up_targets_latest_due_sydney_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = Mock()
+    monkeypatch.setattr(catch_up, "listed_companies_job", job)
+    monkeypatch.setattr(
+        catch_up,
+        "_has_success_or_active_run",
+        lambda client, name, *args, **kwargs: name != "asx-listed-companies-snapshot",
+    )
+    catch_up.run_catch_up(Mock(), datetime(2026, 12, 8, 16, tzinfo=workflow.SYDNEY))
+    catch_up.run_catch_up(Mock(), datetime(2026, 12, 8, 17, 10, tzinfo=workflow.SYDNEY))
+    assert [call.kwargs["input"].date for call in job.run.call_args_list] == [
+        "2026-12-07",
+        "2026-12-08",
+    ]
 
 
 def _run(
@@ -343,6 +406,62 @@ def test_run_audit_retries_failed_run_even_with_matching_input() -> None:
     assert not catch_up._has_success_or_active_run(
         client, "asx-200-profile-capture", date(2026, 11, 12), due, due.replace(hour=8)
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "created_hour", "output", "expected"),
+    [
+        (
+            V1TaskStatus.COMPLETED,
+            6,
+            {"snapshot_task": {"target": "2026-12-07", "path": None}},
+            True,
+        ),
+        (V1TaskStatus.COMPLETED, 6, {"snapshot_task": {"target": None, "path": None}}, False),
+        (V1TaskStatus.COMPLETED, 7, {"target": None, "path": None}, False),
+        (V1TaskStatus.QUEUED, 6, {}, True),
+        (V1TaskStatus.RUNNING, 6, {}, True),
+        (V1TaskStatus.FAILED, 6, {}, False),
+    ],
+)
+def test_listing_run_audit_uses_target_not_snapshot_presence(
+    status: V1TaskStatus,
+    created_hour: int,
+    output: dict[str, object],
+    expected: bool,
+) -> None:
+    client = Mock()
+    due = datetime(2026, 12, 7, 6, tzinfo=UTC)
+    client.runs.list.return_value.rows = [
+        _run(
+            "asx-listed-companies-snapshot",
+            status,
+            due.replace(hour=created_hour),
+            output=output,
+        )
+    ]
+    assert (
+        catch_up._has_success_or_active_run(
+            client,
+            "asx-listed-companies-snapshot",
+            date(2026, 12, 7),
+            due,
+            due.replace(hour=8),
+        )
+        is expected
+    )
+
+
+def test_listing_audit_rejects_completed_run_without_target() -> None:
+    client = Mock()
+    due = datetime(2026, 6, 7, 7, tzinfo=UTC)
+    client.runs.list.return_value.rows = [
+        _run("asx-listed-companies-snapshot", V1TaskStatus.COMPLETED, due)
+    ]
+    with pytest.raises(ValueError, match="no target"):
+        catch_up._has_success_or_active_run(
+            client, "asx-listed-companies-snapshot", date(2026, 6, 7), due, due.replace(hour=8)
+        )
 
 
 def test_index_catch_up_is_independent_of_successful_profile_run(
