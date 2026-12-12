@@ -22,6 +22,35 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 metadata = MetaData()
 
+government_bond_yields = Table(
+    "government_bond_yields",
+    metadata,
+    Column("country", String(2), nullable=False),
+    Column("tenor_years", Integer, nullable=False),
+    Column("source", String(40), primary_key=True),
+    Column("source_series", String(40), primary_key=True),
+    Column("observation_date", Date, primary_key=True),
+    Column("yield_percent", Numeric(16, 8), nullable=False),
+    Column("fetched_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("tenor_years IN (2, 3, 5, 10)", name="ck_bond_yields_tenor"),
+)
+Index(
+    "ix_bond_yields_lookup",
+    government_bond_yields.c.country,
+    government_bond_yields.c.tenor_years,
+    government_bond_yields.c.observation_date.desc(),
+)
+
+government_bond_yield_progress = Table(
+    "government_bond_yield_progress",
+    metadata,
+    Column("source", String(40), primary_key=True),
+    Column("source_series", String(40), primary_key=True),
+    Column("last_observation_date", Date, nullable=False),
+    Column("checked_through", Date, nullable=False),
+    Column("completed_at", DateTime(timezone=True), nullable=False),
+)
+
 asx_listed_companies_snapshots = Table(
     "asx_listed_companies_snapshots",
     metadata,
