@@ -268,21 +268,6 @@ def bootstrap(engine: Engine, session: requests.Session) -> None:
         ) from errors[0]
 
 
-def _authenticate(session: requests.Session, key: str) -> None:
-    # Requests exceptions and raise_for_status can include the credential-bearing URL.
-    try:
-        response = session.get(AUTH_URL, params={"c": key, "f": "json"}, timeout=40)
-    except requests.RequestException:
-        raise RuntimeError("Trading Economics credential check network request failed") from None
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Trading Economics credential check failed (HTTP {response.status_code})"
-        )
-    payload = response.json()
-    if not isinstance(payload, list):
-        raise ValueError("Trading Economics did not authenticate the supplied API key")
-
-
 def collect(engine: Engine, session: requests.Session, through: date) -> None:
     errors: list[Exception] = []
     for series in SERIES:
@@ -320,14 +305,10 @@ class CaptureInput(BaseModel):
 
 
 def run(now: datetime | None = None) -> None:
-    key = os.getenv("TRADING_ECONOMICS_API_KEY", "")
-    if not key.strip():
-        raise RuntimeError("Set TRADING_ECONOMICS_API_KEY before collecting bond yields")
     through = (now or datetime.now(UTC)).date() - timedelta(days=1)
     engine = create_engine(get_settings().database_url, pool_pre_ping=True)
     try:
         with requests.Session() as session:
-            _authenticate(session, key)
             bootstrap(engine, session)
             collect(engine, session, through)
     finally:
