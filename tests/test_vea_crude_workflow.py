@@ -108,6 +108,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         "asx-200-profile-capture",
         "asx-200-index-capture",
         "asx-listed-companies-snapshot",
+        "government-bond-yields",
         "market-catch-up",
     ]
     assert registered[0].idempotency.key_expression == "input.date"
@@ -118,6 +119,7 @@ def test_hatchet_registers_one_market_scheduler_and_independent_jobs(
         ["0 7 * * *"],
         ["0 7 * * *"],
         ["0 6,7 * * *"],
+        ["0 1 * * *"],
         ["10,25,40,55 * * * *"],
     ]
 

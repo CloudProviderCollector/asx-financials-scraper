@@ -72,6 +72,15 @@ def _response(session: requests.Session, url: str, **kwargs: Any) -> requests.Re
     return response
 
 
+def _authenticate(session: requests.Session, key: str) -> None:
+    try:
+        response = session.get(AUTH_URL, params={"c": key}, timeout=40)
+    except requests.RequestException:
+        raise RuntimeError("Trading Economics authentication network request failed") from None
+    if response.status_code != 200:
+        raise RuntimeError(f"Trading Economics authentication returned HTTP {response.status_code}")
+
+
 def fred_rows(session: requests.Session, series: Series) -> list[tuple[date, Decimal]]:
     response = _response(session, FRED_URL, params={"id": series.official})
     reader = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")))
@@ -305,14 +314,18 @@ class CaptureInput(BaseModel):
 
 
 def run(now: datetime | None = None) -> None:
+    key = os.getenv("TRADING_ECONOMICS_API_KEY")
+    if not key:
+        raise RuntimeError("Set TRADING_ECONOMICS_API_KEY before collecting bond yields")
     through = (now or datetime.now(UTC)).date() - timedelta(days=1)
-    engine = create_engine(get_settings().database_url, pool_pre_ping=True)
-    try:
-        with requests.Session() as session:
+    with requests.Session() as session:
+        _authenticate(session, key)
+        engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+        try:
             bootstrap(engine, session)
             collect(engine, session, through)
-    finally:
-        engine.dispose()
+        finally:
+            engine.dispose()
 
 
 def register_workflow(hatchet: Hatchet) -> Any:
