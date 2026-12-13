@@ -314,12 +314,11 @@ class CaptureInput(BaseModel):
 
 
 def run(now: datetime | None = None) -> None:
-    key = os.getenv("TRADING_ECONOMICS_API_KEY")
-    if not key:
-        raise RuntimeError("Set TRADING_ECONOMICS_API_KEY before collecting bond yields")
+    key = os.getenv("TRADING_ECONOMICS_API_KEY", "")
     through = (now or datetime.now(UTC)).date() - timedelta(days=1)
     with requests.Session() as session:
-        _authenticate(session, key)
+        if key:
+            _authenticate(session, key)
         engine = create_engine(get_settings().database_url, pool_pre_ping=True)
         try:
             bootstrap(engine, session)

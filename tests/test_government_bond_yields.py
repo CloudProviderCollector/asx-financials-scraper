@@ -5,7 +5,7 @@ import gzip
 import json
 from datetime import date
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from workflows import government_bond_yields as bonds
@@ -139,13 +139,27 @@ def test_authentication_network_failure_does_not_log_secret_url() -> None:
     assert "private-key" not in str(exc.value)
 
 
-def test_missing_credentials_do_not_start_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("TRADING_ECONOMICS_API_KEY", raising=False)
+@pytest.mark.parametrize("key", [None, ""])
+def test_empty_credentials_allow_public_collection(
+    monkeypatch: pytest.MonkeyPatch, key: str | None
+) -> None:
+    if key is None:
+        monkeypatch.delenv("TRADING_ECONOMICS_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TRADING_ECONOMICS_API_KEY", key)
+    session = MagicMock()
     engine = Mock()
+    monkeypatch.setattr(bonds.requests, "Session", Mock(return_value=session))
     monkeypatch.setattr(bonds, "create_engine", Mock(return_value=engine))
-    with pytest.raises(RuntimeError, match="TRADING_ECONOMICS_API_KEY"):
-        bonds.run()
-    bonds.create_engine.assert_not_called()
+    bootstrap = Mock()
+    collect = Mock()
+    monkeypatch.setattr(bonds, "bootstrap", bootstrap)
+    monkeypatch.setattr(bonds, "collect", collect)
+    bonds.run()
+    session.get.assert_not_called()
+    bootstrap.assert_called_once()
+    collect.assert_called_once()
+    engine.dispose.assert_called_once()
 
 
 def test_bootstrap_retries_only_unfinished_tenors(monkeypatch: pytest.MonkeyPatch) -> None:
