@@ -1,4 +1,4 @@
-"""Read-only, source-separated government bond benchmark yields."""
+"""Read-only government bond benchmark yields."""
 
 import logging
 from collections import defaultdict
@@ -12,16 +12,13 @@ from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from asx_financials.config import get_settings
-from asx_financials.infrastructure.persistence.schema import (
-    government_bond_yield_progress,
-    government_bond_yields,
-)
+from asx_financials.infrastructure.persistence.schema import government_bond_yields
 
 LOGGER = logging.getLogger(__name__)
-COUNTRIES = {"AU": "Australia", "US": "United States"}
+COUNTRIES = (("US", "United States"), ("AU", "Australia"))
+OFFICIAL_SOURCES = {"US": "FRED", "AU": "RBA"}
 
 type YieldRow = tuple[str, int, date, Decimal]
-type ProgressRow = tuple[str, date, date]
 
 
 @st.cache_resource
@@ -31,115 +28,106 @@ def engine() -> Engine:
     )
 
 
-def load_yields(db: Engine, country: str, source: str) -> tuple[list[YieldRow], list[ProgressRow]]:
+def load_yields(db: Engine) -> list[YieldRow]:
     yields = government_bond_yields
-    progress = government_bond_yield_progress
     with db.connect() as connection:
         rows = [
-            (row.source_series, row.tenor_years, row.observation_date, row.yield_percent)
+            (row.country, row.tenor_years, row.observation_date, row.source, row.yield_percent)
             for row in connection.execute(
                 select(
-                    yields.c.source_series,
+                    yields.c.country,
                     yields.c.tenor_years,
                     yields.c.observation_date,
+                    yields.c.source,
                     yields.c.yield_percent,
-                )
-                .where(yields.c.country == country, yields.c.source == source)
-                .order_by(yields.c.observation_date, yields.c.tenor_years)
-            )
-        ]
-        checkpoints = [
-            (row.source_series, row.last_observation_date, row.checked_through)
-            for row in connection.execute(
-                select(
-                    progress.c.source_series,
-                    progress.c.last_observation_date,
-                    progress.c.checked_through,
                 ).where(
-                    progress.c.source == source,
-                    progress.c.source_series.in_({row[0] for row in rows}),
+                    yields.c.country.in_(OFFICIAL_SOURCES),
+                    yields.c.source.in_((*OFFICIAL_SOURCES.values(), "Trading Economics")),
                 )
             )
         ]
-    return rows, checkpoints
+    by_date: dict[tuple[str, int, date], tuple[str, Decimal]] = {}
+    for country, tenor, day, source, value in rows:
+        key = (country, tenor, day)
+        if key not in by_date or source == OFFICIAL_SOURCES[country]:
+            by_date[key] = (source, value)
+    return [
+        (country, tenor, day, by_date[(country, tenor, day)][1])
+        for country, tenor, day in sorted(by_date, key=lambda key: (key[0], key[2], key[1]))
+    ]
 
 
 def yield_chart(rows: list[YieldRow], period: str = "1y") -> go.Figure:
-    by_series: dict[tuple[int, str], list[tuple[date, Decimal]]] = defaultdict(list)
-    for symbol, tenor, day, value in rows:
-        by_series[(tenor, symbol)].append((day, value))
-    figure = go.Figure()
-    for (tenor, symbol), values in sorted(by_series.items()):
-        figure.add_trace(
-            go.Scatter(
-                x=[day for day, _ in values],
-                y=[float(value) for _, value in values],
-                name=f"{tenor}y ({symbol})",
-                mode="lines+markers",
-                connectgaps=False,
-            )
-        )
     latest = max(row[2] for row in rows)
     if period == "All":
         start = min(row[2] for row in rows)
     elif period in ("1y", "4y"):
-        start = pd.Timestamp(latest) - pd.DateOffset(years=int(period[0]))
+        start = (pd.Timestamp(latest) - pd.DateOffset(years=int(period[0]))).date()
     else:
         raise ValueError(f"Unknown history range: {period}")
-    figure.update_xaxes(
-        title_text="Observation date",
-        range=[start, latest],
+    by_tenor: dict[int, list[tuple[date, Decimal]]] = defaultdict(list)
+    for _, tenor, day, value in rows:
+        if start <= day <= latest:
+            by_tenor[tenor].append((day, value))
+    figure = go.Figure()
+    for tenor, values in sorted(by_tenor.items()):
+        figure.add_trace(
+            go.Scatter(
+                x=[day for day, _ in values],
+                y=[float(value) for _, value in values],
+                name=f"{tenor}y",
+                mode="lines+markers",
+                connectgaps=False,
+            )
+        )
+    visible = [float(value) for values in by_tenor.values() for _, value in values]
+    low, high = min(visible), max(visible)
+    padding = max((high - low) * 0.05, 0.05)
+    figure.update_xaxes(title_text="Observation date", range=[start, latest])
+    figure.update_yaxes(
+        title_text="Nominal benchmark yield (% p.a.)",
+        range=[low - padding, high + padding],
     )
-    figure.update_yaxes(title_text="Nominal benchmark yield (% p.a.)")
     figure.update_layout(hovermode="x unified")
     return figure
 
 
-def show_yields(rows: list[YieldRow], checkpoints: list[ProgressRow], source: str) -> None:
-    st.caption(
-        f"{source} nominal government bond benchmark yields, percent per annum. "
-        "Different sources can represent different benchmarks and are not combined. "
-        "Dates are published observation dates; missing dates are not filled. "
-        "These are yields, not bond prices or realized returns."
-    )
+def show_yields(rows: list[YieldRow], country: str, period: str) -> None:
+    st.subheader(dict(COUNTRIES)[country])
     if not rows:
-        st.info("No stored government bond yields for this country and source yet.")
+        st.info("No stored government bond yields for this country yet.")
         return
 
-    latest: dict[tuple[int, str], tuple[date, Decimal]] = {}
-    for symbol, tenor, day, value in rows:
-        latest[(tenor, symbol)] = (day, value)
-    status = {symbol: (last, through) for symbol, last, through in checkpoints}
-    st.subheader("Latest observation by tenor")
+    latest: dict[int, tuple[date, Decimal]] = {}
+    for _, tenor, day, value in rows:
+        latest[tenor] = (day, value)
+    st.markdown("**Latest observation by tenor**")
     st.dataframe(
         pd.DataFrame(
             [
                 {
                     "Tenor": f"{tenor}y",
-                    "Series": symbol,
                     "Observation date": day,
                     "Yield (% p.a.)": float(value),
-                    "Checked through": status.get(symbol, (None, None))[1],
                 }
-                for (tenor, symbol), (day, value) in sorted(latest.items())
+                for tenor, (day, value) in sorted(latest.items())
             ]
         ),
         hide_index=True,
         width="stretch",
     )
-    st.caption(
-        "Each tenor shows its own latest published date. Checked through is the worker's "
-        "last verified date, not necessarily a date with an observation."
-    )
-    st.subheader("Historical yields")
-    period = st.radio("History range", ("1y", "4y", "All"), horizontal=True)
+    st.markdown("**Historical yields**")
     st.plotly_chart(yield_chart(rows, period), width="stretch")
-    tenor = st.selectbox("Historical observations for tenor", sorted({row[1] for row in rows}))
+    tenor = st.selectbox(
+        "Historical observations for tenor",
+        sorted(latest),
+        key=f"history-{country}",
+    )
     st.dataframe(
         pd.DataFrame(
             [
-                {"Date": day, "Series": symbol, "Yield (% p.a.)": float(value)}
-                for symbol, years, day, value in reversed(rows)
+                {"Date": day, "Yield (% p.a.)": float(value)}
+                for _, years, day, value in reversed(rows)
                 if years == tenor
             ]
         ),
@@ -151,15 +139,22 @@ def show_yields(rows: list[YieldRow], checkpoints: list[ProgressRow], source: st
 def main() -> None:
     st.set_page_config(page_title="Government bond yields", layout="wide")
     st.title("Government bond yields")
-    country = st.selectbox("Country", tuple(COUNTRIES), format_func=COUNTRIES.__getitem__)
-    source = st.selectbox("Source", ("RBA" if country == "AU" else "FRED", "Trading Economics"))
+    st.caption(
+        "Nominal government bond benchmark yields, percent per annum. Stored observations "
+        "are combined by country and tenor; when both feeds publish on the same date, "
+        "the official FRED/RBA observation takes precedence. Different feeds can represent "
+        "different benchmarks. Missing dates are not filled. These are yields, not bond "
+        "prices or realized returns."
+    )
+    period = st.radio("History range", ("1y", "4y", "All"), horizontal=True)
     try:
-        rows, checkpoints = load_yields(engine(), country, source)
+        rows = load_yields(engine())
     except (SQLAlchemyError, OSError, ValueError):
         LOGGER.exception("Could not read stored government bond yields")
         st.error("Could not read PostgreSQL. Check DATABASE_URL and run Alembic migrations.")
         return
-    show_yields(rows, checkpoints, source)
+    for country, _ in COUNTRIES:
+        show_yields([row for row in rows if row[0] == country], country, period)
 
 
 if __name__ == "__main__":
