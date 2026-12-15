@@ -88,7 +88,9 @@ def test_main_renders_us_then_australia_without_country_or_source_selector() -> 
     assert show.call_args_list[0].args == ([rows[1]], "US", "1y")
     assert show.call_args_list[1].args == ([rows[0]], "AU", "1y")
     streamlit.selectbox.assert_not_called()
-    streamlit.radio.assert_called_once()
+    streamlit.radio.assert_called_once_with(
+        "History range", ("1y", "5y", "10y", "max"), horizontal=True
+    )
 
 
 def test_show_yields_displays_latest_per_tenor_and_combined_history() -> None:
@@ -118,19 +120,24 @@ def test_show_yields_displays_latest_per_tenor_and_combined_history() -> None:
 def test_range_reanchors_and_y_axis_fits_visible_observations() -> None:
     rows = [
         ("US", 2, date(2013, 5, 20), Decimal("-2")),
+        ("US", 2, date(2017, 12, 9), Decimal("1")),
+        ("US", 2, date(2021, 12, 9), Decimal("2")),
         ("US", 2, date(2025, 12, 9), Decimal("3")),
         ("US", 5, date(2026, 12, 9), Decimal("4")),
     ]
-    all_chart = dashboard.yield_chart(rows, "All")
+    all_chart = dashboard.yield_chart(rows, "max")
     one_year = dashboard.yield_chart(rows, "1y")
-    four_year = dashboard.yield_chart(rows, "4y")
+    five_year = dashboard.yield_chart(rows, "5y")
+    ten_year = dashboard.yield_chart(rows, "10y")
 
     assert all_chart.layout.xaxis.range == (date(2013, 5, 20), date(2026, 12, 9))
     assert one_year.layout.xaxis.range == (date(2025, 12, 9), date(2026, 12, 9))
-    assert four_year.layout.xaxis.range == (date(2022, 12, 9), date(2026, 12, 9))
+    assert five_year.layout.xaxis.range == (date(2021, 12, 9), date(2026, 12, 9))
+    assert ten_year.layout.xaxis.range == (date(2016, 12, 9), date(2026, 12, 9))
     assert all_chart.layout.yaxis.range == (-2.3, 4.3)
     assert one_year.layout.yaxis.range == (2.95, 4.05)
-    assert four_year.layout.yaxis.range == (2.95, 4.05)
+    assert five_year.layout.yaxis.range == (1.9, 4.1)
+    assert ten_year.layout.yaxis.range == (0.85, 4.15)
     assert [trace.x for trace in one_year.data] == [
         (date(2025, 12, 9),),
         (date(2026, 12, 9),),

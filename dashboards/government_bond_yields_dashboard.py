@@ -59,10 +59,10 @@ def load_yields(db: Engine) -> list[YieldRow]:
 
 def yield_chart(rows: list[YieldRow], period: str = "1y") -> go.Figure:
     latest = max(row[2] for row in rows)
-    if period == "All":
+    if period == "max":
         start = min(row[2] for row in rows)
-    elif period in ("1y", "4y"):
-        start = (pd.Timestamp(latest) - pd.DateOffset(years=int(period[0]))).date()
+    elif period in ("1y", "5y", "10y"):
+        start = (pd.Timestamp(latest) - pd.DateOffset(years=int(period[:-1]))).date()
     else:
         raise ValueError(f"Unknown history range: {period}")
     by_tenor: dict[int, list[tuple[date, Decimal]]] = defaultdict(list)
@@ -146,7 +146,7 @@ def main() -> None:
         "different benchmarks. Missing dates are not filled. These are yields, not bond "
         "prices or realized returns."
     )
-    period = st.radio("History range", ("1y", "4y", "All"), horizontal=True)
+    period = st.radio("History range", ("1y", "5y", "10y", "max"), horizontal=True)
     try:
         rows = load_yields(engine())
     except (SQLAlchemyError, OSError, ValueError):
