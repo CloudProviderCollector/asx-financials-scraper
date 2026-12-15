@@ -64,7 +64,7 @@ def load_yields(db: Engine, country: str, source: str) -> tuple[list[YieldRow], 
     return rows, checkpoints
 
 
-def yield_chart(rows: list[YieldRow]) -> go.Figure:
+def yield_chart(rows: list[YieldRow], period: str = "1y") -> go.Figure:
     by_series: dict[tuple[int, str], list[tuple[date, Decimal]]] = defaultdict(list)
     for symbol, tenor, day, value in rows:
         by_series[(tenor, symbol)].append((day, value))
@@ -80,16 +80,15 @@ def yield_chart(rows: list[YieldRow]) -> go.Figure:
             )
         )
     latest = max(row[2] for row in rows)
+    if period == "All":
+        start = min(row[2] for row in rows)
+    elif period in ("1y", "4y"):
+        start = pd.Timestamp(latest) - pd.DateOffset(years=int(period[0]))
+    else:
+        raise ValueError(f"Unknown history range: {period}")
     figure.update_xaxes(
         title_text="Observation date",
-        range=[pd.Timestamp(latest) - pd.DateOffset(years=1), latest],
-        rangeselector={
-            "buttons": [
-                {"count": 1, "label": "1y", "step": "year", "stepmode": "backward"},
-                {"count": 4, "label": "4y", "step": "year", "stepmode": "backward"},
-                {"label": "All", "step": "all"},
-            ]
-        },
+        range=[start, latest],
     )
     figure.update_yaxes(title_text="Nominal benchmark yield (% p.a.)")
     figure.update_layout(hovermode="x unified")
@@ -133,7 +132,8 @@ def show_yields(rows: list[YieldRow], checkpoints: list[ProgressRow], source: st
         "last verified date, not necessarily a date with an observation."
     )
     st.subheader("Historical yields")
-    st.plotly_chart(yield_chart(rows), width="stretch")
+    period = st.radio("History range", ("1y", "4y", "All"), horizontal=True)
+    st.plotly_chart(yield_chart(rows, period), width="stretch")
     tenor = st.selectbox("Historical observations for tenor", sorted({row[1] for row in rows}))
     st.dataframe(
         pd.DataFrame(

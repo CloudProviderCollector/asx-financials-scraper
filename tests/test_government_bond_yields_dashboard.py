@@ -90,6 +90,7 @@ def test_show_yields_uses_latest_date_per_tenor_and_preserves_history() -> None:
     ]
     with patch.object(dashboard, "st") as streamlit:
         streamlit.selectbox.return_value = 2
+        streamlit.radio.return_value = "1y"
         dashboard.show_yields(rows, [("DGS10", date(2026, 12, 12), date(2026, 12, 15))], "FRED")
 
     latest = streamlit.dataframe.call_args_list[0].args[0]
@@ -104,6 +105,20 @@ def test_show_yields_uses_latest_date_per_tenor_and_preserves_history() -> None:
     assert all(not trace.connectgaps for trace in chart.data)
     history = streamlit.dataframe.call_args_list[1].args[0]
     assert history["Date"].tolist() == [date(2026, 12, 15), date(2026, 12, 12)]
+
+
+def test_history_range_reanchors_to_latest_observation_after_all() -> None:
+    rows = [
+        ("DGS2", 2, date(2013, 5, 20), Decimal("2.0")),
+        ("DGS2", 2, date(2026, 12, 9), Decimal("3.0")),
+    ]
+    all_range = dashboard.yield_chart(rows, "All").layout.xaxis.range
+    one_year = dashboard.yield_chart(rows, "1y").layout.xaxis.range
+    four_year = dashboard.yield_chart(rows, "4y").layout.xaxis.range
+
+    assert all_range == (date(2013, 5, 20), date(2026, 12, 9))
+    assert one_year == (dashboard.pd.Timestamp("2025-12-09"), date(2026, 12, 9))
+    assert four_year == (dashboard.pd.Timestamp("2022-12-09"), date(2026, 12, 9))
 
 
 def test_empty_yields_have_no_chart() -> None:
