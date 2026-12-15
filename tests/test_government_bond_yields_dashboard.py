@@ -81,16 +81,13 @@ def test_main_renders_us_then_australia_without_country_or_source_selector() -> 
         patch.object(dashboard, "load_yields", return_value=rows) as load,
         patch.object(dashboard, "show_yields") as show,
     ):
-        streamlit.radio.return_value = "1y"
         dashboard.main()
 
     load.assert_called_once_with(engine.return_value)
-    assert show.call_args_list[0].args == ([rows[1]], "US", "1y")
-    assert show.call_args_list[1].args == ([rows[0]], "AU", "1y")
+    assert show.call_args_list[0].args == ([rows[1]], "US")
+    assert show.call_args_list[1].args == ([rows[0]], "AU")
     streamlit.selectbox.assert_not_called()
-    streamlit.radio.assert_called_once_with(
-        "History range", ("1y", "5y", "10y", "max"), horizontal=True
-    )
+    streamlit.radio.assert_not_called()
 
 
 def test_show_yields_displays_latest_per_tenor_and_combined_history() -> None:
@@ -101,7 +98,7 @@ def test_show_yields_displays_latest_per_tenor_and_combined_history() -> None:
     ]
     with patch.object(dashboard, "st") as streamlit:
         streamlit.selectbox.return_value = 2
-        dashboard.show_yields(rows, "US", "1y")
+        dashboard.show_yields(rows, "US")
 
     streamlit.subheader.assert_called_once_with("United States")
     latest = streamlit.dataframe.call_args_list[0].args[0]
@@ -117,7 +114,7 @@ def test_show_yields_displays_latest_per_tenor_and_combined_history() -> None:
     assert streamlit.selectbox.call_args.kwargs["key"] == "history-US"
 
 
-def test_range_reanchors_and_y_axis_fits_visible_observations() -> None:
+def test_in_chart_buttons_reanchor_and_refit_y_axis() -> None:
     rows = [
         ("US", 2, date(2013, 5, 20), Decimal("-2")),
         ("US", 2, date(2017, 12, 9), Decimal("1")),
@@ -125,33 +122,37 @@ def test_range_reanchors_and_y_axis_fits_visible_observations() -> None:
         ("US", 2, date(2025, 12, 9), Decimal("3")),
         ("US", 5, date(2026, 12, 9), Decimal("4")),
     ]
-    all_chart = dashboard.yield_chart(rows, "max")
-    one_year = dashboard.yield_chart(rows, "1y")
-    five_year = dashboard.yield_chart(rows, "5y")
-    ten_year = dashboard.yield_chart(rows, "10y")
-
-    assert all_chart.layout.xaxis.range == (date(2013, 5, 20), date(2026, 12, 9))
-    assert one_year.layout.xaxis.range == (date(2025, 12, 9), date(2026, 12, 9))
-    assert five_year.layout.xaxis.range == (date(2021, 12, 9), date(2026, 12, 9))
-    assert ten_year.layout.xaxis.range == (date(2016, 12, 9), date(2026, 12, 9))
-    assert all_chart.layout.yaxis.range == (-2.3, 4.3)
-    assert one_year.layout.yaxis.range == (2.95, 4.05)
-    assert five_year.layout.yaxis.range == (1.9, 4.1)
-    assert ten_year.layout.yaxis.range == (0.85, 4.15)
-    assert [trace.x for trace in one_year.data] == [
-        (date(2025, 12, 9),),
-        (date(2026, 12, 9),),
+    chart = dashboard.yield_chart(rows)
+    buttons = chart.layout.updatemenus[0].buttons
+    assert [button.label for button in buttons] == ["1y", "5y", "10y", "max"]
+    expected = [
+        ((date(2025, 12, 9), date(2026, 12, 9)), (2.95, 4.05)),
+        ((date(2021, 12, 9), date(2026, 12, 9)), (1.9, 4.1)),
+        ((date(2016, 12, 9), date(2026, 12, 9)), (0.85, 4.15)),
+        ((date(2013, 5, 20), date(2026, 12, 9)), (-2.3, 4.3)),
     ]
+    for button, (x_range, y_range) in zip(buttons, expected, strict=True):
+        assert button.method == "relayout"
+        assert tuple(button.args[0]["xaxis.range"]) == x_range
+        assert tuple(button.args[0]["yaxis.range"]) == y_range
+    assert chart.layout.xaxis.range == expected[0][0]
+    assert chart.layout.yaxis.range == expected[0][1]
+    assert chart.data[0].x == (
+        date(2013, 5, 20),
+        date(2017, 12, 9),
+        date(2021, 12, 9),
+        date(2025, 12, 9),
+    )
 
 
 def test_constant_visible_yield_still_has_nonzero_y_range() -> None:
-    chart = dashboard.yield_chart([("AU", 2, date(2026, 12, 9), Decimal("3"))], "1y")
+    chart = dashboard.yield_chart([("AU", 2, date(2026, 12, 9), Decimal("3"))])
     assert chart.layout.yaxis.range == (2.95, 3.05)
 
 
 def test_empty_country_has_no_chart_but_other_country_can_render() -> None:
     with patch.object(dashboard, "st") as streamlit:
-        dashboard.show_yields([], "AU", "1y")
+        dashboard.show_yields([], "AU")
 
     streamlit.subheader.assert_called_once_with("Australia")
     streamlit.info.assert_called_once()

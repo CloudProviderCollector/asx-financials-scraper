@@ -57,7 +57,7 @@ def load_yields(db: Engine) -> list[YieldRow]:
     ]
 
 
-def yield_chart(rows: list[YieldRow], period: str = "1y") -> go.Figure:
+def _axis_ranges(rows: list[YieldRow], period: str) -> tuple[list[date], list[float]]:
     latest = max(row[2] for row in rows)
     if period == "max":
         start = min(row[2] for row in rows)
@@ -65,10 +65,16 @@ def yield_chart(rows: list[YieldRow], period: str = "1y") -> go.Figure:
         start = (pd.Timestamp(latest) - pd.DateOffset(years=int(period[:-1]))).date()
     else:
         raise ValueError(f"Unknown history range: {period}")
+    visible = [float(value) for _, _, day, value in rows if start <= day <= latest]
+    low, high = min(visible), max(visible)
+    padding = max((high - low) * 0.05, 0.05)
+    return [start, latest], [low - padding, high + padding]
+
+
+def yield_chart(rows: list[YieldRow]) -> go.Figure:
     by_tenor: dict[int, list[tuple[date, Decimal]]] = defaultdict(list)
     for _, tenor, day, value in rows:
-        if start <= day <= latest:
-            by_tenor[tenor].append((day, value))
+        by_tenor[tenor].append((day, value))
     figure = go.Figure()
     for tenor, values in sorted(by_tenor.items()):
         figure.add_trace(
@@ -80,19 +86,38 @@ def yield_chart(rows: list[YieldRow], period: str = "1y") -> go.Figure:
                 connectgaps=False,
             )
         )
-    visible = [float(value) for values in by_tenor.values() for _, value in values]
-    low, high = min(visible), max(visible)
-    padding = max((high - low) * 0.05, 0.05)
-    figure.update_xaxes(title_text="Observation date", range=[start, latest])
-    figure.update_yaxes(
-        title_text="Nominal benchmark yield (% p.a.)",
-        range=[low - padding, high + padding],
+    ranges = {period: _axis_ranges(rows, period) for period in ("1y", "5y", "10y", "max")}
+    figure.update_xaxes(title_text="Observation date", range=ranges["1y"][0])
+    figure.update_yaxes(title_text="Nominal benchmark yield (% p.a.)", range=ranges["1y"][1])
+    figure.update_layout(
+        hovermode="x unified",
+        margin={"t": 65},
+        updatemenus=[
+            {
+                "type": "buttons",
+                "direction": "right",
+                "x": 0,
+                "y": 1.15,
+                "buttons": [
+                    {
+                        "label": period,
+                        "method": "relayout",
+                        "args": [
+                            {
+                                "xaxis.range": x_range,
+                                "yaxis.range": y_range,
+                            }
+                        ],
+                    }
+                    for period, (x_range, y_range) in ranges.items()
+                ],
+            }
+        ],
     )
-    figure.update_layout(hovermode="x unified")
     return figure
 
 
-def show_yields(rows: list[YieldRow], country: str, period: str) -> None:
+def show_yields(rows: list[YieldRow], country: str) -> None:
     st.subheader(dict(COUNTRIES)[country])
     if not rows:
         st.info("No stored government bond yields for this country yet.")
@@ -117,7 +142,7 @@ def show_yields(rows: list[YieldRow], country: str, period: str) -> None:
         width="stretch",
     )
     st.markdown("**Historical yields**")
-    st.plotly_chart(yield_chart(rows, period), width="stretch")
+    st.plotly_chart(yield_chart(rows), width="stretch")
     tenor = st.selectbox(
         "Historical observations for tenor",
         sorted(latest),
@@ -146,7 +171,6 @@ def main() -> None:
         "different benchmarks. Missing dates are not filled. These are yields, not bond "
         "prices or realized returns."
     )
-    period = st.radio("History range", ("1y", "5y", "10y", "max"), horizontal=True)
     try:
         rows = load_yields(engine())
     except (SQLAlchemyError, OSError, ValueError):
@@ -154,7 +178,7 @@ def main() -> None:
         st.error("Could not read PostgreSQL. Check DATABASE_URL and run Alembic migrations.")
         return
     for country, _ in COUNTRIES:
-        show_yields([row for row in rows if row[0] == country], country, period)
+        show_yields([row for row in rows if row[0] == country], country)
 
 
 if __name__ == "__main__":
