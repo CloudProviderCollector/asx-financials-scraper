@@ -21,16 +21,30 @@ def capture_lease(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
 def test_roster_is_resolved_from_repository_root() -> None:
     assert workflow.ROSTER.is_file()
-    assert workflow.ROSTER.name == "asx200_20261201.csv"
+    assert workflow.ROSTER.name == "asx200_20261218.csv"
     tickers = workflow.load_tickers(workflow.ROSTER)
-    assert len(tickers) == 199
+    assert len(tickers) == 200
     assert {"BJY", "DVP", "XYZ"} <= set(tickers)
-    assert {"ASK", "IFL", "NSR", "QUB", "VAU", "XYX"}.isdisjoint(tickers)
-    with workflow.ROSTER.with_name("asx200_20261122.csv").open(newline="") as source:
+    added = {"DDR", "ELS", "SIQ", "SRL", "SSM", "SX2", "WBT"}
+    assert added <= set(tickers)
+    excluded = {"ASK", "EVT", "GNC", "GQG", "IFL", "NSR", "PNR", "QUB", "RWC", "TUA", "VAU", "XYX"}
+    assert excluded.isdisjoint(tickers)
+    with workflow.ROSTER.with_name("asx200_20261201.csv").open(newline="") as source:
         original = list(csv.DictReader(source))
     with workflow.ROSTER.open(newline="") as source:
         active = list(csv.DictReader(source))
-    assert active == [row for row in original if row["ticker"] != "VAU"]
+    removed = {"EVT", "GNC", "GQG", "PNR", "RWC", "TUA"}
+    assert {row["ticker"]: row for row in active if row["ticker"] not in added} == {
+        row["ticker"]: row for row in original if row["ticker"] not in removed
+    }
+    new_sources = {
+        row["ticker"]: (row["added"], row["source"]) for row in active if row["ticker"] in added
+    }
+    assert new_sources["DDR"] == ("2026-11-18", "sp_asx200_20261111")
+    assert new_sources["SX2"] == ("2026-12-08", "sp_asx200_20261202")
+    assert {new_sources[ticker] for ticker in added - {"DDR", "SX2"}} == {
+        ("2026-09-21", "sp_asx200_20260904")
+    }
 
 
 class AfterClose(datetime):
@@ -41,7 +55,7 @@ class AfterClose(datetime):
 
 def test_capture_rejects_asx_300_roster(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(workflow, "load_tickers", lambda path: [f"T{i:03}" for i in range(300)])
-    with pytest.raises(ValueError, match="Active ASX 200 roster must contain exactly 199 tickers"):
+    with pytest.raises(ValueError, match="Active ASX 200 roster must contain exactly 200 tickers"):
         workflow.capture(Mock(), datetime(2026, 11, 12, 17, tzinfo=workflow.SYDNEY))
 
 
@@ -155,22 +169,22 @@ def test_resume_requires_both_profile_and_daily_price(
         raw_payloads=[Mock()],
     )
     monkeypatch.setattr(
-        workflow, "load_tickers", lambda path: ["BHP", "CBA"] + [f"T{i:03}" for i in range(197)]
+        workflow, "load_tickers", lambda path: ["BHP", "CBA"] + [f"T{i:03}" for i in range(198)]
     )
     monkeypatch.setattr(
         workflow,
         "completed_tickers",
-        lambda engine, day: {"BHP", "CBA", *[f"T{i:03}" for i in range(197)]},
+        lambda engine, day: {"BHP", "CBA", *[f"T{i:03}" for i in range(198)]},
     )
     monkeypatch.setattr(
         workflow,
         "completed_price_tickers",
-        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(197)]},
+        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(198)]},
     )
     monkeypatch.setattr(
         workflow,
         "completed_session_tickers",
-        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(197)]},
+        lambda engine, day: {"BHP", *[f"T{i:03}" for i in range(198)]},
     )
     price_bar = Mock()
     provider.fetch_daily_price.return_value = price_bar
@@ -215,7 +229,7 @@ def test_failed_profile_remains_retryable(monkeypatch: pytest.MonkeyPatch) -> No
     store = Mock()
     provider = Mock()
     provider.fetch_profile.return_value = SimpleNamespace(company_profile=None)
-    completed = {f"T{i:03}" for i in range(198)}
+    completed = {f"T{i:03}" for i in range(199)}
     monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", *completed])
     monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
     monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
@@ -246,7 +260,7 @@ def test_late_profile_requires_price_and_maps_to_last_close(
         ),
         raw_payloads=[],
     )
-    completed = {f"T{i:03}" for i in range(198)}
+    completed = {f"T{i:03}" for i in range(199)}
     monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", *completed])
     monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
     monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
@@ -283,7 +297,7 @@ def test_late_stale_quote_cannot_be_mapped(monkeypatch: pytest.MonkeyPatch) -> N
             },
         )
     )
-    completed = {f"T{i:03}" for i in range(198)}
+    completed = {f"T{i:03}" for i in range(199)}
     monkeypatch.setattr(workflow, "load_tickers", lambda path: ["ZIP", *completed])
     monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: completed)
     monkeypatch.setattr(workflow, "PostgresFinancialDataStore", lambda engine, lease: store)
@@ -325,7 +339,7 @@ def test_missing_daily_price_fails_without_saving_profile(monkeypatch: pytest.Mo
         )
     )
     provider.fetch_daily_price.side_effect = ValueError("no daily price and volume")
-    completed = {f"T{i:03}" for i in range(198)}
+    completed = {f"T{i:03}" for i in range(199)}
     monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", *completed])
     monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
     monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
@@ -357,7 +371,7 @@ def test_capture_continues_after_ticker_fetch_failure(
             raw_payloads=[],
         ),
     ]
-    completed = {f"T{i:03}" for i in range(197)}
+    completed = {f"T{i:03}" for i in range(198)}
     monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", "BHP", *completed])
     monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
     monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
@@ -386,7 +400,7 @@ def test_capture_stops_on_database_write_failure(monkeypatch: pytest.MonkeyPatch
         ),
         raw_payloads=[],
     )
-    completed = {f"T{i:03}" for i in range(197)}
+    completed = {f"T{i:03}" for i in range(198)}
     monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA", "BHP", *completed])
     monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: completed)
     monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: completed)
@@ -415,7 +429,7 @@ def test_capture_releases_lease_after_pause(
         workflow.CaptureInterruptedError("capture paused"),
         workflow.CaptureInterruptedError("capture paused"),
     ]
-    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA"] * 199)
+    monkeypatch.setattr(workflow, "load_tickers", lambda path: ["CBA"] * 200)
     monkeypatch.setattr(workflow, "completed_tickers", lambda engine, day: set())
     monkeypatch.setattr(workflow, "completed_price_tickers", lambda engine, day: set())
     monkeypatch.setattr(workflow, "completed_session_tickers", lambda engine, day: set())

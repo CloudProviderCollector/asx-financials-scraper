@@ -33,7 +33,7 @@ from asx_financials.ingest_ticker_csv import load_tickers
 LOGGER = logging.getLogger(__name__)
 SYDNEY = ZoneInfo("Australia/Sydney")
 CALENDAR = xcals.get_calendar("XASX")
-ROSTER = Path(__file__).resolve().parents[1] / "data" / "asx200" / "asx200_20261201.csv"
+ROSTER = Path(__file__).resolve().parents[1] / "data" / "asx200" / "asx200_20261218.csv"
 INTERVAL_SECONDS = 10
 MAX_PAUSE_SECONDS = 120
 
@@ -167,8 +167,8 @@ def capture(engine: Engine, now: datetime | None = None, target: date | None = N
     if target is not None and target != day:
         raise ValueError(f"Only the latest closed ASX session ({day}) can be captured")
     tickers = load_tickers(ROSTER)
-    if len(tickers) != 199:
-        raise ValueError("Active ASX 200 roster must contain exactly 199 tickers")
+    if len(tickers) != 200:
+        raise ValueError("Active ASX 200 roster must contain exactly 200 tickers")
 
     with CaptureLease(engine) as lease:
         if latest_closed_session(datetime.now(UTC)) != day:
