@@ -19,7 +19,7 @@ from asx_financials.infrastructure.persistence.schema import (
     raw_source_payloads,
 )
 
-ROSTER = Path(__file__).resolve().parents[1] / "data" / "asx200" / "asx200_20261201.csv"
+ROSTER = Path(__file__).resolve().parents[1] / "data" / "asx200" / "asx200_20261218.csv"
 SYDNEY = ZoneInfo("Australia/Sydney")
 
 
@@ -38,11 +38,11 @@ def load_roster(path: Path = ROSTER) -> dict[str, dict[str, str]]:
         rows = list(reader)
         roster = {row["ticker"]: row for row in rows}
     if (
-        len(rows) != 199
-        or len(roster) != 199
+        len(rows) != 200
+        or len(roster) != 200
         or any(not ticker or not row["name"] for ticker, row in roster.items())
     ):
-        raise ValueError("Active ASX 200 roster must contain 199 distinct named tickers")
+        raise ValueError("Active ASX 200 roster must contain 200 distinct named tickers")
     return roster
 
 
