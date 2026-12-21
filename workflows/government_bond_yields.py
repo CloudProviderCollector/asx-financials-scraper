@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -82,8 +83,25 @@ def _authenticate(session: requests.Session, key: str) -> None:
 
 
 def fred_rows(session: requests.Session, series: Series) -> list[tuple[date, Decimal]]:
-    response = _response(session, FRED_URL, params={"id": series.official})
-    reader = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")))
+    try:
+        response = _response(session, FRED_URL, params={"id": series.official})
+        content = response.content.decode("utf-8-sig")
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 403:
+            raise
+        symbol = series.official
+        page = _response(session, f"https://fred.stlouisfed.org/data/{symbol}.txt").text
+        if f"<td>{symbol}</td>" not in page:
+            raise ValueError(f"Unexpected FRED table for {symbol}") from exc
+        # FRED renders the first rows as HTML and embeds the rest as #date|value.
+        points = re.findall(
+            r'(?:<th[^>]*>|#)(\d{4}-\d{2}-\d{2})(?:</th>\s*<td[^>]*>|\|)\s*([^<\s]+)',
+            page,
+        )
+        if not points or f"<td>{points[0][0]} to {points[-1][0]}</td>" not in page:
+            raise ValueError(f"Incomplete FRED table for {symbol}") from exc
+        content = f"observation_date,{symbol}\n" + "\n".join(f"{d},{v}" for d, v in points)
+    reader = csv.DictReader(io.StringIO(content))
     if reader.fieldnames != ["observation_date", series.official]:
         raise ValueError(f"Unexpected FRED headers for {series.official}: {reader.fieldnames}")
     rows: list[tuple[date, Decimal]] = []
@@ -238,43 +256,37 @@ def save_rows(
     return count
 
 
-def bootstrap(engine: Engine, session: requests.Session) -> None:
-    """Load complete official history independently per tenor; failed series retry next run."""
+def refresh_official(engine: Engine, session: requests.Session, through: date) -> None:
+    """Backfill new series and refresh published observations through the target date."""
     errors: list[Exception] = []
+    rba = None
     for series in SERIES:
-        if series.country != "US" or _progress(engine, "FRED", series.official):
-            continue
+        source = "FRED" if series.country == "US" else "RBA"
+        symbol = series.official
         try:
-            rows = fred_rows(session, series)
-            save_rows(engine, series, "FRED", series.official, rows, rows[-1][0])
-            LOGGER.info("Backfilled FRED %s: %s observations", series.official, len(rows))
+            previous = _progress(engine, source, symbol)
+            if previous and previous[1] >= through:
+                continue
+            if source == "FRED":
+                rows = fred_rows(session, series)
+            else:
+                if rba is None:
+                    rba = rba_rows(_response(session, RBA_URL))
+                rows = rba[symbol]
+            # Resume from the observation, not the check date: publication can lag.
+            start = previous[0] if previous else date.min
+            eligible = [(day, value) for day, value in rows if start <= day <= through]
+            if not eligible:
+                raise ValueError(f"{symbol}: no observations between {start} and {through}")
+            save_rows(engine, series, source, symbol, eligible, through)
+            LOGGER.info(
+                "Checked %s %s through %s; latest %s", source, symbol, through, eligible[-1][0]
+            )
         except Exception as exc:
-            LOGGER.exception("FRED bootstrap failed for %s", series.official)
+            LOGGER.exception("%s refresh failed for %s", source, symbol)
             errors.append(exc)
-    pending = [
-        series
-        for series in SERIES
-        if series.country == "AU" and not _progress(engine, "RBA", series.official)
-    ]
-    if pending:
-        try:
-            data = rba_rows(_response(session, RBA_URL))
-        except Exception as exc:
-            LOGGER.exception("RBA F2 bootstrap failed")
-            errors.append(exc)
-        else:
-            for series in pending:
-                try:
-                    rows = data[series.official]
-                    save_rows(engine, series, "RBA", series.official, rows, rows[-1][0])
-                    LOGGER.info("Backfilled RBA %s: %s observations", series.official, len(rows))
-                except Exception as exc:
-                    LOGGER.exception("RBA bootstrap failed for %s", series.official)
-                    errors.append(exc)
     if errors:
-        raise RuntimeError(
-            f"Government bond bootstrap failed for {len(errors)} series"
-        ) from errors[0]
+        raise RuntimeError(f"Official yield refresh failed for {len(errors)} series") from errors[0]
 
 
 def collect(engine: Engine, session: requests.Session, through: date) -> None:
@@ -317,12 +329,14 @@ def run(now: datetime | None = None) -> None:
     key = os.getenv("TRADING_ECONOMICS_API_KEY", "")
     through = (now or datetime.now(UTC)).date() - timedelta(days=1)
     with requests.Session() as session:
-        if key:
-            _authenticate(session, key)
         engine = create_engine(get_settings().database_url, pool_pre_ping=True)
         try:
-            bootstrap(engine, session)
-            collect(engine, session, through)
+            try:
+                refresh_official(engine, session, through)
+            finally:
+                if key:
+                    _authenticate(session, key)
+                collect(engine, session, through)
         finally:
             engine.dispose()
 

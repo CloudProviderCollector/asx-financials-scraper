@@ -24,6 +24,21 @@ def test_fred_skips_missing_observations_and_checks_series_header() -> None:
         bonds.fred_rows(session, bonds.SERIES[0])
 
 
+def test_fred_table_fallback_preserves_history_and_skips_holidays() -> None:
+    session = Mock()
+    denied = bonds.requests.HTTPError(response=Mock(status_code=403))
+    page = Mock(text="""<td>DGS2</td><td>2025-12-31 to 2026-01-02</td>
+        <th scope="row">2025-12-31</th><td> 4.1</td>
+        #2026-01-01| .
+        #2026-01-02| 4.2
+    """)
+    session.get.side_effect = [denied, page]
+    assert bonds.fred_rows(session, bonds.SERIES[0]) == [
+        (date(2025, 12, 31), Decimal("4.1")),
+        (date(2026, 1, 2), Decimal("4.2")),
+    ]
+
+
 def test_rba_uses_series_ids_and_allows_missing_trailing_cells() -> None:
     csv = (
         "F2 CAPITAL MARKET YIELDS - GOVERNMENT BONDS\n"
@@ -151,18 +166,36 @@ def test_empty_credentials_allow_public_collection(
     engine = Mock()
     monkeypatch.setattr(bonds.requests, "Session", Mock(return_value=session))
     monkeypatch.setattr(bonds, "create_engine", Mock(return_value=engine))
-    bootstrap = Mock()
+    refresh = Mock()
     collect = Mock()
-    monkeypatch.setattr(bonds, "bootstrap", bootstrap)
+    monkeypatch.setattr(bonds, "refresh_official", refresh)
     monkeypatch.setattr(bonds, "collect", collect)
     bonds.run()
     session.get.assert_not_called()
-    bootstrap.assert_called_once()
+    refresh.assert_called_once()
     collect.assert_called_once()
     engine.dispose.assert_called_once()
 
 
-def test_bootstrap_retries_only_unfinished_tenors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_refresh_picks_up_delayed_publications(monkeypatch: pytest.MonkeyPatch) -> None:
+    series = (bonds.SERIES[0], *bonds.SERIES[4:])
+    monkeypatch.setattr(bonds, "SERIES", series)
+    days = [date(2026, 1, i) for i in range(1, 6)]
+    rows = [(day, Decimal("4")) for day in days]
+    monkeypatch.setattr(bonds, "_progress", Mock(return_value=(days[1], days[2])))
+    monkeypatch.setattr(bonds, "fred_rows", Mock(return_value=rows))
+    rba = Mock(return_value={s.official: rows for s in series[1:]})
+    monkeypatch.setattr(bonds, "rba_rows", rba)
+    save = Mock()
+    monkeypatch.setattr(bonds, "save_rows", save)
+    bonds.refresh_official(Mock(), Mock(), days[3])
+    rba.assert_called_once()
+    assert save.call_count == len(series)
+    for call in save.call_args_list:
+        assert call.args[4:] == (rows[1:4], days[3])
+
+
+def test_refresh_retries_only_unfinished_tenors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bonds, "SERIES", (bonds.SERIES[0], bonds.SERIES[1]))
     monkeypatch.setattr(
         bonds,
@@ -176,6 +209,7 @@ def test_bootstrap_retries_only_unfinished_tenors(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(bonds, "fred_rows", fetch)
     save = Mock()
     monkeypatch.setattr(bonds, "save_rows", save)
-    bonds.bootstrap(Mock(), Mock())
+    bonds.refresh_official(Mock(), Mock(), date(2026, 1, 1))
+    fetch.assert_called_once()
     assert fetch.call_args.args[1] == bonds.SERIES[1]
     assert save.call_args.args[3] == "DGS3"
